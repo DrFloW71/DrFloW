@@ -6,6 +6,8 @@ from dataclasses import asdict, is_dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from weda_context_manager import validate_connector_context
+
 
 def _json_default(value):
     if is_dataclass(value):
@@ -38,6 +40,7 @@ class LocalServer:
         fly_dictation_start_handler=None,
         fly_dictation_stop_handler=None,
         fly_dictation_status_provider=None,
+        context_handler=None,
         on_context=None,
         on_import_status=None,
         on_debug_log=None,
@@ -59,6 +62,7 @@ class LocalServer:
         self.fly_dictation_start_handler = fly_dictation_start_handler
         self.fly_dictation_stop_handler = fly_dictation_stop_handler
         self.fly_dictation_status_provider = fly_dictation_status_provider
+        self.context_handler = context_handler
         self.on_context = on_context
         self.on_import_status = on_import_status
         self.on_debug_log = on_debug_log
@@ -130,9 +134,14 @@ class LocalServer:
                     request = state.import_manager.get_latest()
                     query = parse_qs(parsed.query)
                     current_patient_id = (query.get("patient_id") or [""])[0]
-                    patient_matches = True
-                    if request and request.patient_id and current_patient_id:
-                        patient_matches = _same_patient_id(request.patient_id, current_patient_id)
+                    request_id = (query.get("request_id") or [""])[0]
+                    request_matches = not request_id or bool(request and request.id == request_id)
+                    patient_matches = bool(
+                        not request or (
+                            not request.patient_id and not request_id
+                            or _same_patient_id(request.patient_id, current_patient_id)
+                        )
+                    )
                     state._log(
                         "info",
                         "server",
@@ -149,8 +158,9 @@ class LocalServer:
                     self._send_json(
                         {
                             "ok": True,
-                            "request": request,
+                            "request": request if request_matches and patient_matches else None,
                             "patient_matches": patient_matches,
+                            "request_matches": request_matches,
                         }
                     )
                     return
@@ -193,7 +203,16 @@ class LocalServer:
                 payload = self._read_json()
 
                 if parsed.path == "/weda/context":
-                    context = state.context_manager.update_context(payload)
+                    try:
+                        if state.context_handler:
+                            context = state.context_handler(payload)
+                        else:
+                            job = state.connector_status_provider("") if state.connector_status_provider else None
+                            validate_connector_context(job, payload)
+                            context = state.context_manager.update_context(payload)
+                    except ValueError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=409)
+                        return
                     state._log(
                         "info",
                         "weda",
@@ -269,9 +288,9 @@ class LocalServer:
                             "error": payload.get("error") or "",
                         },
                     )
-                    if state.on_import_status:
+                    if request is not None and state.on_import_status:
                         state.on_import_status(request, payload)
-                    self._send_json({"ok": True, "request": request})
+                    self._send_json({"ok": request is not None, "request": request})
                     return
 
                 if parsed.path == "/debug/log":
@@ -289,14 +308,15 @@ class LocalServer:
 
                 if parsed.path == "/connector/start":
                     job = state.connector_start_handler(payload) if state.connector_start_handler else None
+                    self._send_json({"ok": True, "job": job})
                     state._log(
                         "info",
                         "connector",
                         "connector_start_http",
                         "Déclenchement connecteur reçu.",
-                        {"job_id": job.get("id", "") if isinstance(job, dict) else ""},
+                        {"job_id": job.get("id", ""), "status": job.get("status", ""), "startup_ms": job.get("startup_ms")}
+                        if isinstance(job, dict) else {},
                     )
-                    self._send_json({"ok": True, "job": job})
                     return
 
                 if parsed.path == "/connector/stop":

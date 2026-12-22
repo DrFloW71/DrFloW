@@ -13,6 +13,7 @@ import numpy as np
 from app import AssistantApp
 
 from stt_audio_utils import should_skip_audio_for_transcription
+from stt_engine_manager import backend_config_for
 from transcriber import Transcriber, analyze_audio_array, prepare_audio_array_for_whisper
 from whisper_model_manager import WhisperModelManager, WhisperSettings, canonical_french_whisper_model_name
 
@@ -66,9 +67,60 @@ class FlyDictationAudioTests(unittest.TestCase):
 
 
 class FlyDictationFilterTests(unittest.TestCase):
+    def test_fly_prompt_avoids_priming_whisper_with_curly_apostrophes(self):
+        app = AssistantApp.__new__(AssistantApp)
+        app.get_whisper_settings = Mock(return_value={})
+        app.dictation_glossary = ("L’Éclat Bleu",)
+        app.config = {}
+        self.assertNotIn("’", app.get_fly_whisper_settings()["initial_prompt"])
+
+        saved_prompt = "Dictée en français. Ne pas produire d’anglais."
+        app.config = {"fly_dictation": {"initial_prompt": saved_prompt}}
+        options = app.get_fly_whisper_settings()
+        self.assertEqual(options["initial_prompt"], "Dictée en français. Ne pas produire d'anglais.")
+        self.assertEqual(options["hotwords"], "L’Éclat Bleu")
+        self.assertEqual(app.config["fly_dictation"]["initial_prompt"], saved_prompt)
+
+    def test_both_modes_share_personal_glossary_and_only_main_uses_consultation_terms(self):
+        app = AssistantApp.__new__(AssistantApp)
+        app.config = {"medical_transcription": {"permanent_hotwords": ["Mot médical"]}}
+        app.dictation_glossary = ("Néovelle", "L’Éclat Bleu")
+        app.selected_input_device = Mock(return_value="")
+        app.get_active_whisper_initial_prompt_text = Mock(return_value="Consultation en français.")
+        app.get_active_weda_context_text = Mock(return_value="Examen: Terme du dossier")
+        app.correction_store = Mock()
+        app.correction_store.hotwords.return_value = ["Correction validée"]
+        app.model_var = Mock(get=lambda: "medium")
+        app.device_var = Mock(get=lambda: "cpu")
+        app.compute_var = Mock(get=lambda: "int8")
+        app.stt_allow_experimental_var = app.stt_keep_audio_var = Mock(get=lambda: False)
+        app.stt_auto_fallback_var = app.stt_show_warnings_var = Mock(get=lambda: True)
+
+        def effective_options():
+            main = app.get_stt_settings()
+            fly = {**main, **app.get_fly_whisper_settings()}
+            return backend_config_for(main, "faster-whisper"), backend_config_for(fly, "faster-whisper")
+
+        main, fly = effective_options()
+        self.assertEqual(main["hotwords"], "Néovelle, L’Éclat Bleu, Mot médical, Terme du dossier, Correction validée")
+        self.assertEqual(fly["hotwords"], "Néovelle, L’Éclat Bleu")
+        self.assertNotIn("Terme du dossier", fly["initial_prompt"])
+        self.assertEqual(main["glossary_count"], 2)
+        self.assertEqual(fly["glossary_count"], 2)
+        self.assertEqual(app.config, {"medical_transcription": {"permanent_hotwords": ["Mot médical"]}})
+
+        app.dictation_glossary = ()
+        main, fly = effective_options()
+        self.assertEqual(main["hotwords"], "Mot médical, Terme du dossier, Correction validée")
+        self.assertEqual(fly["hotwords"], "")
+        self.assertEqual(fly["glossary_count"], 0)
+
     def test_fly_filter_accepts_valid_short_press_and_preserves_main_settings(self):
         config = {"fly_dictation": {"min_seconds": 0.2}, "audio_filter": {"min_duration_seconds": 0.8}}
-        app = types.SimpleNamespace(config=config, get_whisper_settings=Mock(return_value={}))
+        app = AssistantApp.__new__(AssistantApp)
+        app.config = config
+        app.dictation_glossary = ()
+        app.get_whisper_settings = Mock(return_value={})
         settings = AssistantApp.get_fly_whisper_settings(app)
         self.assertEqual(settings["audio_filter"]["min_duration_seconds"], 0.2)
         self.assertEqual(config["audio_filter"]["min_duration_seconds"], 0.8)
@@ -90,6 +142,7 @@ class FlyDictationFilterTests(unittest.TestCase):
         )
         self.assertEqual(result.text, "Bonjour.")
         model.transcribe.assert_called_once()
+        self.assertNotIn("hotwords", model.transcribe.call_args.kwargs)
 
     def test_silence_result_shows_microphone_guidance_and_does_not_paste(self):
         app = types.SimpleNamespace(
@@ -119,6 +172,70 @@ class FlyDictationFilterTests(unittest.TestCase):
             result = types.SimpleNamespace(text=text, model_label="fake", elapsed_seconds=0.0)
             AssistantApp.on_fly_dictation_result(app, result, 2.0)
             app.copy_and_paste_fly_dictation_text.assert_called_with(text)
+
+
+class FlyDictationPasteTests(unittest.TestCase):
+    def assert_pasted_text(self, raw, expected):
+        app = AssistantApp.__new__(AssistantApp)
+        app.config = {}
+        app.dictation_glossary = ("Vita’forme",)
+        app.root = Mock()
+        app.fly_dictation_status_var = Mock()
+        app.get_fly_dictation_settings = Mock(return_value={})
+        app.send_fly_dictation_paste = Mock()
+        with patch("app.read_text_from_clipboard", return_value=(True, "ancien")), \
+             patch("app.copy_text_to_clipboard", return_value=True) as copy:
+            app.copy_and_paste_fly_dictation_text(raw)
+            copy.assert_called_once_with(expected, app.root)
+            app.root.after.call_args.args[1]()
+            app.send_fly_dictation_paste.assert_called_once_with(
+                expected, clipboard_snapshot_available=True, previous_clipboard_text="ancien",
+            )
+
+    def test_removes_pause_apostrophes_before_pasting(self):
+        self.assert_pasted_text(
+            "Prenez un’ livre en' fonction de vos’ envies.\n"
+            "Veillez à ce que’ ce soit ' lisible avec’ moi’, puis’ relisez’.",
+            "Prenez un livre en fonction de vos envies.\n"
+            "Veillez à ce que ce soit lisible avec moi, puis relisez.",
+        )
+
+    def test_keeps_elisions_single_quotes_and_minutes(self):
+        self.assert_pasted_text(
+            "J’ai dit ‘c’est prêt’ et 'd’accord'. L’\nexamen d' aujourd’hui dure 5’. "
+            "Jusqu’ à ce qu' il arrive, restez’ ici’",
+            "J’ai dit ‘c’est prêt’ et 'd’accord'. L’examen d'aujourd’hui dure 5’. "
+            "Jusqu’à ce qu'il arrive, restez ici",
+        )
+
+    def test_separates_words_joined_by_a_pause_without_splitting_elisions(self):
+        self.assert_pasted_text(
+            "Les dates d’aujourd'hui et de’demain. Prenez un’rendez'vous avec’moi. "
+            "Lorsqu’il s’agit d’un livre, quelqu’un l’apporte jusqu’à l’école.",
+            "Les dates d’aujourd'hui et de demain. Prenez un rendez vous avec moi. "
+            "Lorsqu’il s’agit d’un livre, quelqu’un l’apporte jusqu’à l’école.",
+        )
+
+    def test_separates_capitalized_words_and_preserves_the_next_elision(self):
+        self.assert_pasted_text(
+            "Un’Rendez’Vous à’l’accueil pour’s’assurer qu’il vient.",
+            "Un Rendez Vous à l’accueil pour s’assurer qu’il vient.",
+        )
+
+    def test_removes_unpaired_leading_and_variant_marks_across_segments(self):
+        self.assert_pasted_text(
+            "Venez ’avec moi‘ puis ʼprenez un´ livre.\n’\n'Ensuite, ’ouvrez-le. "
+            "L ’exemple qu 'on a ’donné estʼ ici‛.",
+            "Venez avec moi puis prenez un livre.\nEnsuite, ouvrez-le. "
+            "L’exemple qu'on a donné est ici.",
+        )
+
+    def test_keeps_names_quotes_and_lexical_apostrophes(self):
+        text = (
+            "O’Neill a dit 'c'est prêt'. L’Haÿ-les-Roses, prud’hommes, presqu’île, "
+            "rock'n'roll, grand’mère, Vita’forme et ‘d’accord’. Rendez-vous dans 5’30."
+        )
+        self.assert_pasted_text(text, text)
 
 
 class FlyDictationMissingAudioTests(unittest.TestCase):

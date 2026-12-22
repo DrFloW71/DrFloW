@@ -29,6 +29,14 @@ class PatientSafetyTests(unittest.TestCase):
         self.assertEqual(state.level, PATIENT_SAFETY_OK)
         self.assertTrue(state.allows_import)
 
+    def test_legacy_start_binding_waits_for_collected_context(self):
+        context = self.context()
+        context.raw = {"context_source": "connector_start_binding"}
+        state = evaluate_patient_context(context)
+        self.assertFalse(state.allows_generation)
+        self.assertFalse(state.allows_import)
+        self.assertIn("attente du contexte", state.title)
+
     def test_old_context_remains_valid_without_expiration(self):
         state = evaluate_patient_context(self.context(minutes_old=100000))
         self.assertEqual(state.level, PATIENT_SAFETY_OK)

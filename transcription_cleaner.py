@@ -36,6 +36,18 @@ RMS_PEAK_RE = re.compile(r".*(RMS\s*=|peak\s*=|dur[ée]e\s*=).*", re.IGNORECASE)
 SPACE_RE = re.compile(r"[ \t]+")
 MULTI_BLANK_RE = re.compile(r"\n{3,}")
 BLOOD_PRESSURE_RE = re.compile(r"\b([12]?\d{2})\s*,\s*(\d{2})\b")
+FLY_APOSTROPHE_VARIANTS = str.maketrans({"ʼ": "’", "‛": "’", "＇": "'", "´": "'", "`": "'"})
+FLY_QUOTATION_RE = re.compile(r"(?<!\w)(?:'(?=\w).*?(?<=\S)'|‘(?=\w).*?(?<=\S)’)(?!\w)")
+FLY_DICTATION_APOSTROPHE_RE = re.compile(
+    r"(?P<left>\b\w+)?(?P<before>\s*)(?P<mark>['‘’]+)(?P<after>\s*)"
+    r"(?=(?P<right>\w*))"  # Le mot suivant peut lui-même précéder une apostrophe.
+)
+FLY_ELISION_STEMS = {
+    "c", "d", "j", "l", "m", "n", "s", "t", "qu", "jusqu", "lorsqu", "puisqu",
+    "quoiqu", "quelqu", "presqu", "aujourd", "entr", "prud",
+}
+FLY_ELISION_START_RE = re.compile(r"[aeiouyhàâäæéèêëîïôöœùûüÿ\d]", re.IGNORECASE)
+FLY_LEXICAL_PAIRS = {("rock", "n"), ("grand", "mère"), ("grand", "père")}
 
 
 def clean_transcription_text(raw_text: str, config: dict | None = None) -> str:
@@ -70,6 +82,54 @@ def clean_transcription_text(raw_text: str, config: dict | None = None) -> str:
     cleaned = "\n".join(lines).strip()
     cleaned = MULTI_BLANK_RE.sub("\n\n", cleaned)
     return cleaned
+
+
+def clean_fly_dictation_text(
+    raw_text: str, config: dict | None = None, *, glossary: Iterable[str] = (),
+) -> str:
+    """Retire les apostrophes de pause du texte à coller et rejoint les élisions coupées."""
+    text = clean_transcription_text(raw_text, config).translate(FLY_APOSTROPHE_VARIANTS)
+    # Une marque isolée devant un mot ne suffit pas à ouvrir une citation.
+    quote_positions = {
+        pos for quote in FLY_QUOTATION_RE.finditer(text)
+        for pos in (quote.start(), quote.end() - 1)
+    }
+    protected_pairs = FLY_LEXICAL_PAIRS | {
+        (match["left"], match["right"])
+        for term in glossary
+        for match in FLY_DICTATION_APOSTROPHE_RE.finditer(term.casefold().translate(FLY_APOSTROPHE_VARIANTS))
+        if match["left"] and match["right"]
+    }
+
+    def replace_apostrophe(match: re.Match[str]) -> str:
+        left, right = match["left"] or "", match["right"]
+        before, after = match["before"], match["after"]
+        if match.start("mark") in quote_positions or (not before and left[-1:].isdigit()):
+            return match[0]
+
+        stem, following = left.casefold(), right.casefold()
+        joined = bool(left and right) and not (before or after)
+        if stem in FLY_ELISION_STEMS and (joined or FLY_ELISION_START_RE.match(right)):
+            return left + match["mark"][0]
+        if joined:
+            # Une majuscule peut aussi être produite après chaque pause.
+            if (stem, following) in protected_pairs or (len(left) == 1 and stem not in {"a", "à"}):
+                return left + match["mark"][0]
+            if following in {"s", "t", "re", "ve", "ll"} and not text.startswith(
+                ("'", "’", "‘"), match.end("right")
+            ):
+                return left + match["mark"][0]
+            # Rétablir la séparation des mots soudés par Whisper (« de’demain »).
+            return left + " "
+
+        # Une pause peut occuper un segment Whisper entier entre deux lignes.
+        if "\n" in before or "\n" in after:
+            return left + "\n"
+        if after or (before and right):
+            return left + " "
+        return left
+
+    return FLY_DICTATION_APOSTROPHE_RE.sub(replace_apostrophe, text).strip()
 
 
 def should_drop_transcription_line(line: str, blocked_patterns: list[str]) -> bool:

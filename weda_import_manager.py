@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from patient_safety import patient_ids_match
+
 
 def utc_now_iso() -> str:
     return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
@@ -62,6 +64,13 @@ class WedaImportManager:
     def update_status(self, payload: dict[str, Any]) -> WedaImportRequest | None:
         with self._lock:
             if self._request is None:
+                return None
+            request_id = str(payload.get("request_id") or payload.get("requestId") or "")
+            if request_id != self._request.id:
+                return None
+            if self._request.patient_id and not patient_ids_match(
+                self._request.patient_id, payload.get("current_patient_id")
+            ):
                 return None
             self._request.status = str(payload.get("status") or self._request.status)
             self._request.updated_at = utc_now_iso()

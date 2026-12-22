@@ -24,7 +24,14 @@ class AudioWindow:
 class ProgressiveAudioWindowBuffer:
     """Build ordered overlapping windows while retaining every newly received sample."""
 
-    def __init__(self, *, sample_rate: int, window_seconds: float, overlap_seconds: float):
+    def __init__(
+        self,
+        *,
+        sample_rate: int,
+        window_seconds: float,
+        overlap_seconds: float,
+        first_window_seconds: float | None = None,
+    ):
         if sample_rate <= 0:
             raise ValueError("sample_rate doit être positif")
         if window_seconds <= 0:
@@ -33,8 +40,13 @@ class ProgressiveAudioWindowBuffer:
             raise ValueError("overlap_seconds doit être compris entre 0 et window_seconds")
         self.sample_rate = int(sample_rate)
         self.window_frames = max(1, round(float(window_seconds) * self.sample_rate))
-        self.overlap_frames = max(0, round(float(overlap_seconds) * self.sample_rate))
-        self.step_frames = self.window_frames - self.overlap_frames
+        self.overlap_frames = min(self.window_frames - 1, round(float(overlap_seconds) * self.sample_rate))
+        self.first_window_frames = self.window_frames
+        if first_window_seconds is not None:
+            self.first_window_frames = min(
+                self.window_frames,
+                max(self.overlap_frames + 1, round(first_window_seconds * self.sample_rate)),
+            )
         self._chunks: list[object] = []
         self._buffer_frames = 0
         self._next_start_frame = 0
@@ -58,12 +70,15 @@ class ProgressiveAudioWindowBuffer:
         self._buffer_frames += frames
         self._new_frames_since_emit += frames
         windows: list[AudioWindow] = []
-        while self._buffer_frames >= self.window_frames:
-            data = self._materialize(self.window_frames)
+        window_frames = self.first_window_frames if self._index == 0 else self.window_frames
+        while self._buffer_frames >= window_frames:
+            data = self._materialize(window_frames)
             windows.append(self._make_window(data, final=False))
-            self._discard(self.step_frames)
-            self._next_start_frame += self.step_frames
+            step_frames = window_frames - self.overlap_frames
+            self._discard(step_frames)
+            self._next_start_frame += step_frames
             self._new_frames_since_emit = max(0, self._buffer_frames - self.overlap_frames)
+            window_frames = self.window_frames
         return windows
 
     def flush(self, *, continue_stream: bool = False) -> AudioWindow | None:

@@ -51,6 +51,21 @@ class ProgressiveAudioWindowBufferTests(unittest.TestCase):
         self.assertEqual([window.end_seconds for window in windows], [30, 58, 60])
         self.assert_all_samples_covered(samples, windows)
 
+    def test_short_first_window_preserves_all_samples_and_later_window_length(self):
+        samples = np.arange(350, dtype="float32").reshape(-1, 1)
+        buffer = ProgressiveAudioWindowBuffer(
+            sample_rate=10, window_seconds=30, overlap_seconds=2, first_window_seconds=6,
+        )
+        self.assertEqual(buffer.add(samples[:59]), [])
+        first, = buffer.add(samples[59:60])
+        self.assertEqual((first.start_seconds, first.end_seconds), (0, 6))
+        second, = buffer.add(samples[60:340])
+        self.assertEqual((second.start_seconds, second.end_seconds), (4, 34))
+        self.assertEqual(buffer.add(samples[340:]), [])
+        tail = buffer.flush()
+        self.assertEqual((tail.start_seconds, tail.end_seconds), (32, 35))
+        self.assert_all_samples_covered(samples, [first, second, tail])
+
     def test_several_minutes_have_no_missing_samples(self):
         samples, windows = self.build_windows(301)
         self.assertGreater(len(windows), 10)

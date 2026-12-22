@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         Connecteur DrFloW - WEDA 
 // @namespace    http://tampermonkey.net/
-// @version      0.5.14
+// @version      0.7.4
 // @description  Pont local WEDA vers DrFloW : contexte patient et import manuel contrôlé.
 // @match        https://secure.weda.fr/*
 // @run-at       document-idle
 // @noframes
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setClipboard
+// @grant        GM_openInTab
+// @grant        window.close
 // @grant        unsafeWindow
 // @connect      127.0.0.1
 // @connect      localhost
@@ -23,6 +25,7 @@
     }
 
     const SERVER = 'http://127.0.0.1:8765';
+    const SCRIPT_VERSION = '0.7.4';
     const PANEL_ID = 'gemma-weda-assistant-bridge-panel';
     const PANEL_HEADER_ID = 'gemma-weda-assistant-bridge-panel-header';
     const PANEL_BODY_ID = 'gemma-weda-assistant-bridge-panel-body';
@@ -37,6 +40,8 @@
     const LAST_TARGET_MAX_AGE_MS = 10 * 60 * 1000;
     const PAGE_WEDA_CONSULTATION = '/foldermedical/consultationform.aspx';
     const PAGE_WEDA_PATIENT = '/foldermedical/patientviewform.aspx';
+    const PAGE_WEDA_FSE = '/vitalzen/fse.aspx';
+    const SELECTOR_WEDA_AUTOSAVE = '#ButtonAutoSave';
     const SELECTOR_WEDA_SUITE = '#ContentPlaceHolder1_HistoriqueUCForm1_ButtonSuiteWeda';
     const SELECTOR_WEDA_NEW_CONSULTATION = '#ContentPlaceHolder1_MenuNavigate\\:submenu\\:2 > li:nth-child(1) > a';
     const SELECTOR_WEDA_HOME_IMAGE = 'img[src*="W_BLEU.png"], img[src*="W_BLEU"], img[src*="Weda"], img[src*="weda"]';
@@ -51,16 +56,25 @@
     const DEFAULT_CONTEXT_CAPTURE_DELAY_SECONDS = 60;
     const MAX_CONTEXT_CAPTURE_DELAY_SECONDS = 300;
     const CONNECTOR_PENDING_JOB_KEY = 'gemma_weda_assistant_connector_pending_job_v1';
+    const CONNECTOR_TAB_KEY = 'drflow_weda_connector_tab_v1';
+    const CONTEXT_WORKER_PREFIX = 'drflow_weda_context_worker_v1:';
+    const CONTEXT_WORKER_SESSION_KEY = 'drflow_weda_context_worker_session_v1';
+    const CONTEXT_WORKER_TIMEOUT_MS = 22000;
+    const TRANSFER_WORKER_HASH = 'DRFLOW_WEDA_TRANSFER';
+    const TRANSFER_WORKER_SESSION_KEY = 'drflow_weda_transfer_worker_session_v1';
+    const TRANSFER_WORKER_START_TIMEOUT_MS = 30000;
     const CONNECTOR_IMPORT_LOCK_KEY = 'gemma_weda_assistant_connector_import_lock_v1';
     const CONNECTOR_IMPORTED_REQUESTS_KEY = 'gemma_weda_assistant_connector_imported_requests_v1';
     const CONNECTOR_SETTINGS_REFRESH_MS = 15000;
     const CONTEXT_REFRESH_POLL_MS = 1000;
     const CONTEXT_REFRESH_ACTIVE_TAB_KEY = 'drflow_weda_context_active_tab_v1';
     const CONNECTOR_POLL_INTERVAL_MS = 2500;
+    const CONNECTOR_TRANSFER_POLL_INTERVAL_MS = 400;
     const CONNECTOR_RESULT_TIMEOUT_MS = 180000;
     const CONNECTOR_PENDING_MAX_AGE_MS = 10 * 60 * 1000;
-    const CONNECTOR_SHORTCUT_COOLDOWN_MS = 1200;
     const CONNECTOR_CONSULTATION_OPEN_TIMEOUT_MS = 10000;
+    const CONNECTOR_EDITOR_TIMEOUT_MS = 12000;
+    const CONNECTOR_SAVE_TIMEOUT_MS = 15000;
     const CONNECTOR_IMPORT_LOCK_TTL_MS = 30000;
     const CONNECTOR_IMPORTED_REQUEST_MAX_AGE_MS = 60 * 60 * 1000;
     const PHRASE_SECURITE_MEDICO_LEGALE = 'Aucun signe de gravité, Explications claires données au patient. Prise en charge expliquée et acceptée par le patient.';
@@ -112,8 +126,10 @@
         document_now_key: 'F8',
         auto_return_home: true
     };
-    let connectorShortcutInstalled = false;
-    let connectorLastShortcutAt = 0;
+    let connectorStartCommand = null;
+    let connectorStopCommand = null;
+    let connectorContextCollection = null;
+    let connectorResultCache = null;
     let connectorWorkflowBusy = false;
     let connectorDocumentNowBusy = false;
     let flyDictationSettings = {
@@ -129,8 +145,14 @@
         Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
     );
     let contextRefreshPollBusy = false;
+    const contextWorkerId = initWorkerId('DRFLOW_WEDA_CONTEXT', CONTEXT_WORKER_SESSION_KEY);
+    const transferWorkerId = initWorkerId(TRANSFER_WORKER_HASH, TRANSFER_WORKER_SESSION_KEY);
+    const connectorTabId = initConnectorTabId();
+    let openedTransferTab = null;
+    let lastTransferNotice = '';
 
     function markWedaContextTabActive() {
+        if (contextWorkerId || transferWorkerId) return;
         try {
             localStorage.setItem(CONTEXT_REFRESH_ACTIVE_TAB_KEY, JSON.stringify({
                 responderId: contextRefreshResponderId,
@@ -285,7 +307,10 @@
         const text = String(value || location.href || '');
         try {
             const parsed = new URL(text, location.href);
-            return normalizeSpaces(parsed.searchParams.get('PatDk') || '');
+            for (const [name, id] of parsed.searchParams) {
+                if (name.toLowerCase() === 'patdk') return normalizePatientId(id);
+            }
+            return '';
         } catch (_) {
             const match = text.match(/[?&]PatDk=([^&#]+)/i);
             if (!match) return '';
@@ -298,7 +323,7 @@
     }
 
     function normalizePatientId(value) {
-        return normalizeSpaces(value).split('|')[0];
+        return normalizeSpaces(value).split('|')[0].trim();
     }
 
     function samePatient(expected, current) {
@@ -321,6 +346,75 @@
 
     function isWedaConsultationPage() {
         return getHrefLower().includes(PAGE_WEDA_CONSULTATION);
+    }
+
+    function isWedaFsePage() {
+        return getHrefLower().includes(PAGE_WEDA_FSE);
+    }
+
+    function initConnectorTabId() {
+        try {
+            const id = sessionStorage.getItem(CONNECTOR_TAB_KEY) || contextRefreshResponderId;
+            sessionStorage.setItem(CONNECTOR_TAB_KEY, id);
+            return id;
+        } catch (_) {
+            return contextRefreshResponderId;
+        }
+    }
+
+    function initWorkerId(hashName, storageKey) {
+        const id = new URLSearchParams(location.hash.slice(1)).get(hashName);
+        try {
+            if (id) {
+                sessionStorage.setItem(storageKey, id);
+                history.replaceState(null, '', location.pathname + location.search);
+            }
+            return id || sessionStorage.getItem(storageKey) || '';
+        } catch (_) {
+            return id || '';
+        }
+    }
+
+    function patientHomeUrl(patientId) {
+        const url = new URL('/FolderMedical/PatientViewForm.aspx', location.origin);
+        url.searchParams.set('PatDk', patientId);
+        return url;
+    }
+
+    function assertWedaPatient(patientId) {
+        if (!samePatient(patientId, extractPatDk(location.href))) {
+            throw new Error('Le dossier WEDA a changé. Reviens au dossier de la dictée.');
+        }
+    }
+
+    class ConnectorPageChanged extends Error {}
+
+    function connectorPageKey() {
+        const url = new URL(location.href);
+        url.searchParams.sort();
+        return url.pathname.toLowerCase() + url.search;
+    }
+
+    function ownsConnectorJob(job) {
+        if (transferWorkerId || job.transferWorkerId) {
+            return !!transferWorkerId && job.transferWorkerId === transferWorkerId;
+        }
+        return !job.tabId || job.tabId === connectorTabId;
+    }
+
+    function requireConnectorPage(job, consultation = false) {
+        const current = readPendingConnectorJob();
+        if (!connectorSettings.enabled || !current || current.jobId !== job.jobId
+            || !ownsConnectorJob(current)
+            || !samePatient(current.patientId, job.patientId)
+            || !samePatient(current.patientId, extractPatDk(location.href))) {
+            throw new ConnectorPageChanged();
+        }
+        if (consultation && (!isWedaConsultationPage()
+            || (current.consultationPage && current.consultationPage !== connectorPageKey()))) {
+            throw new ConnectorPageChanged();
+        }
+        return current;
     }
 
     function showBadge(message, error = false) {
@@ -420,7 +514,9 @@
     }
 
     function syncConnectorRecordingIndicator(job) {
-        const active = !!job && (job.phase === 'recording' || job.appStatus === 'recording');
+        const active = job?.phase === 'recording' && (
+            job.patientId ? samePatient(job.patientId, extractPatDk(location.href)) : isPreferredWedaContextTab()
+        );
         setWedaPageRecordingIndicator(active);
         setPanelRecordingIndicator(active);
     }
@@ -550,29 +646,30 @@
         if (!el) return false;
         try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
         try {
-            const win = ownerWindowOf(el);
-            const rect = el.getBoundingClientRect();
-            const x = Math.max(1, Math.round(rect.left + rect.width / 2));
-            const y = Math.max(1, Math.round(rect.top + rect.height / 2));
-            ['mouseover', 'mousemove', 'mousedown', 'mouseup', 'click'].forEach(type => {
-                el.dispatchEvent(new win.MouseEvent(type, {
-                    bubbles: true,
-                    cancelable: true,
-                    view: win,
-                    clientX: x,
-                    clientY: y,
-                    button: 0
-                }));
-            });
-        } catch (_) {}
-        try { el.click(); } catch (_) {}
-        return true;
+            el.click();
+            return true;
+        } catch (_) {
+            return false;
+        }
     }
 
     function waitFor(predicate, timeoutMs = 10000, intervalMs = 300) {
         const startedAt = Date.now();
         return new Promise(resolve => {
+            let timer = null;
+            let finished = false;
+            const observers = [];
+            const observedRoots = new Set();
+            function finish(value) {
+                finished = true;
+                clearTimeout(timer);
+                observers.forEach(observer => observer.disconnect());
+                document.removeEventListener('load', tick, true);
+                resolve(value);
+            }
             function tick() {
+                if (finished) return;
+                clearTimeout(timer);
                 let value = null;
                 try {
                     value = predicate();
@@ -580,15 +677,28 @@
                     value = null;
                 }
                 if (value) {
-                    resolve(value);
+                    finish(value);
                     return;
                 }
                 if (Date.now() - startedAt >= timeoutMs) {
-                    resolve(null);
+                    finish(null);
                     return;
                 }
-                setTimeout(tick, intervalMs);
+                if (typeof MutationObserver === 'function') {
+                    for (const doc of getAccessibleDocumentsDeep()) {
+                        const root = doc.documentElement;
+                        if (!root || observedRoots.has(root)) continue;
+                        const observer = new MutationObserver(tick);
+                        observer.observe(root, {
+                            childList: true, subtree: true, attributes: true, characterData: true,
+                        });
+                        observedRoots.add(root);
+                        observers.push(observer);
+                    }
+                }
+                timer = setTimeout(tick, intervalMs);
             }
+            document.addEventListener('load', tick, true);
             tick();
         });
     }
@@ -860,8 +970,8 @@
             const raw = localStorage.getItem(CONNECTOR_PENDING_JOB_KEY);
             const job = raw ? JSON.parse(raw) : null;
             if (!job || !job.jobId) return null;
-            const ageMs = Date.now() - Number(job.ts || 0);
-            if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > CONNECTOR_PENDING_MAX_AGE_MS) {
+            const ageMs = Date.now() - Number(job.updatedAt || job.ts || 0);
+            if (!Number.isFinite(ageMs) || ageMs < 0 || (job.phase !== 'recording' && ageMs > CONNECTOR_PENDING_MAX_AGE_MS)) {
                 localStorage.removeItem(CONNECTOR_PENDING_JOB_KEY);
                 return null;
             }
@@ -872,33 +982,110 @@
     }
 
     function writePendingConnectorJob(job) {
-        try {
-            localStorage.setItem(CONNECTOR_PENDING_JOB_KEY, JSON.stringify({
-                ...job,
-                ts: Number(job.ts || Date.now()),
-                updatedAt: Date.now()
-            }));
-        } catch (_) {}
+        localStorage.setItem(CONNECTOR_PENDING_JOB_KEY, JSON.stringify({
+            ...job,
+            ts: Number(job.ts || Date.now()),
+            updatedAt: Date.now()
+        }));
         syncConnectorRecordingIndicator(job);
     }
 
-    function updatePendingConnectorJob(updates) {
-        const current = readPendingConnectorJob() || {};
-        const next = { ...current, ...updates, updatedAt: Date.now() };
-        if (!next.ts) next.ts = Date.now();
+    function updatePendingConnectorJob(job, updates) {
+        const current = requireConnectorPage(job);
+        const next = { ...current, ...updates };
         writePendingConnectorJob(next);
         return next;
     }
 
-    function clearPendingConnectorJob() {
+    function clearPendingConnectorJob(job) {
+        requireConnectorPage(job);
         try { localStorage.removeItem(CONNECTOR_PENDING_JOB_KEY); } catch (_) {}
         syncConnectorRecordingIndicator(null);
     }
 
-    function getConnectorImportKey(request, currentPatientId, source) {
-        if (source !== 'connector_auto' || !request || !request.id) return '';
-        const patientId = normalizePatientId(currentPatientId || request.patient_id || '');
-        return patientId + '::' + String(request.id || '');
+    function isTransferRunning(job) {
+        return !!job?.transferWorkerId && [
+            'waiting_result', 'open_consultation', 'opening_consultation', 'import_result',
+            'inserting_note', 'structured_fields', 'tagging', 'ready_to_save', 'saving',
+        ].includes(job.phase);
+    }
+
+    function observeTransferProgress() {
+        const job = readPendingConnectorJob();
+        if (transferWorkerId || !job?.transferWorkerId || job.tabId !== connectorTabId) return;
+
+        const notice = job.transferWorkerId + ':' + job.phase;
+        if (lastTransferNotice === notice) return;
+        const messages = {
+            manual_open_consultation: 'Ouvre la consultation dans l’onglet de transfert DrFloW pour reprendre.',
+            manual_import: 'Champ Interrogatoire introuvable. Vérifie l’onglet de transfert DrFloW.',
+            manual_review: 'Le transfert nécessite une vérification dans l’onglet DrFloW.',
+            manual_save: 'Note insérée dans l’onglet DrFloW. La sauvegarde reste à faire.',
+            save_unconfirmed: 'Enregistrement WEDA à vérifier. L’onglet de transfert reste ouvert.',
+            worker_unavailable: 'L’onglet de transfert DrFloW est indisponible. Le résultat reste dans l’application.',
+            error: 'Transfert WEDA interrompu. Vérifie l’onglet de transfert ou DrFloW.',
+        };
+        if (job.phase === 'saved') {
+            lastTransferNotice = notice;
+            if (openedTransferTab?.id === job.transferWorkerId) {
+                const { tab } = openedTransferTab;
+                openedTransferTab = null;
+                try { if (!tab.closed) tab.close(); } catch (_) {}
+            }
+            showBadge(job.tagsToCheck
+                ? 'Note enregistrée dans WEDA. Étiquettes à vérifier : ' + job.tagsToCheck + '.'
+                : 'Note enregistrée dans WEDA.');
+        } else if (messages[job.phase]) {
+            lastTransferNotice = notice;
+            showBadge(job.transferNotice || messages[job.phase], true);
+        }
+    }
+
+    function pauseTransferWorker(job, phase, message) {
+        const current = readPendingConnectorJob();
+        if (!current || current.jobId !== job.jobId || current.transferWorkerId !== job.transferWorkerId
+            || current.phase === 'saved') return;
+        writePendingConnectorJob({ ...current, phase, transferNotice: message });
+        if (transferWorkerId) showBadge(message, true);
+        else observeTransferProgress();
+    }
+
+    function openTransferWorker(waiting) {
+        const job = { ...waiting, transferWorkerId: crypto.randomUUID() };
+        writePendingConnectorJob(job);
+        try {
+            const url = patientHomeUrl(job.patientId);
+            url.hash = TRANSFER_WORKER_HASH + '=' + job.transferWorkerId;
+            const tab = GM_openInTab(url.href, { active: false, insert: true, setParent: true });
+            if (tab) {
+                openedTransferTab = { id: job.transferWorkerId, tab };
+                tab.onclose = () => {
+                    const current = readPendingConnectorJob();
+                    if (current?.transferWorkerId !== job.transferWorkerId || !isTransferRunning(current)) return;
+                    pauseTransferWorker(
+                        current,
+                        current.consultationPage ? 'manual_review' : 'worker_unavailable',
+                        'L’onglet de transfert a été fermé. Vérifie le dossier avant de reprendre l’import.',
+                    );
+                };
+            }
+        } catch (_) {
+            pauseTransferWorker(job, 'worker_unavailable', 'Impossible d’ouvrir l’onglet de transfert WEDA.');
+            return;
+        }
+        showBadge('Le compte rendu va être transféré dans un onglet WEDA en arrière-plan.');
+        setTimeout(() => {
+            const current = readPendingConnectorJob();
+            if (current?.transferWorkerId === job.transferWorkerId
+                && current.phase === 'waiting_result' && !current.transferWorkerReady) {
+                pauseTransferWorker(current, 'worker_unavailable', 'L’onglet de transfert n’a pas répondu. Vérifie WEDA.');
+            }
+        }, TRANSFER_WORKER_START_TIMEOUT_MS);
+    }
+
+    function getConnectorImportKey(request) {
+        if (!request || !request.id || !request.patient_id) return '';
+        return normalizePatientId(request.patient_id) + '::' + String(request.id);
     }
 
     function readConnectorImportedRequests() {
@@ -962,11 +1149,11 @@
             if (!saved || saved.key !== key || saved.lockId !== lockId) return null;
             return { key, lockId };
         } catch (error) {
-            logEvent('warning', 'connector_import_lock_unavailable', 'Verrou import connecteur indisponible, import poursuivi.', {
+            logEvent('warning', 'connector_import_lock_unavailable', 'Verrou import connecteur indisponible.', {
                 key,
                 error: error && error.message ? error.message : String(error)
             });
-            return { key, lockId: '' };
+            return null;
         }
     }
 
@@ -1026,141 +1213,48 @@
     }
 
     async function openConsultationForConnector(job) {
-        if (isWedaConsultationPage()) return true;
+        requireConnectorPage(job);
         if (!isWedaPatientHomePage()) {
-            logEvent('warning', 'connector_open_consultation_wrong_page', 'Ouverture consultation impossible depuis cette page.', {
-                job,
-                href: location.href
-            });
-            showBadge('Connecteur WEDA : ouvre l’accueil patient pour créer la consultation.', true);
-            updatePendingConnectorJob({ phase: 'manual_open_consultation', message: 'Accueil patient WEDA non détecté.' });
-            return false;
+            updatePendingConnectorJob(job, { phase: 'manual_open_consultation' });
+            showBadge('Connecteur WEDA : ouvre l’accueil du dossier ou sa consultation.', true);
+            return;
         }
 
-        const attempts = Number(job.openAttempts || 0) + 1;
+        const request = await fetchConnectorResult(job);
+        requireConnectorPage(job);
+        if (!isWedaPatientHomePage()) return;
         const actionInfo = findWedaNewConsultationAction();
         const fallbackAction = {
             element: null,
             source: 'fallback_postback_menu_general_0_1',
-            score: 10,
-            target: null,
             postBack: {
                 eventTarget: POSTBACK_MENU_GENERAL_EVENTTARGET_WEDA,
                 eventArgument: POSTBACK_NEW_CONSULTATION_GENERAL_WEDA,
-                source: 'known_weda_new_consultation_fallback'
-            }
+            },
         };
-        const action = actionInfo.action || fallbackAction;
-
-        updatePendingConnectorJob({
+        updatePendingConnectorJob(job, {
             phase: 'opening_consultation',
-            openAttempts: attempts,
             openRequestedAt: Date.now(),
-            message: 'Ouverture consultation WEDA.'
+            homeAlreadyShowsNote: patientHomeShowsNote(request),
         });
-        logEvent('info', 'connector_open_consultation', 'Ouverture consultation WEDA demandée.', {
-            jobId: job.jobId,
-            attempts,
-            actionSource: action.source,
-            actionTarget: action.target,
-            actionPostBack: action.postBack || null,
-            candidatesCount: actionInfo.candidates.length,
-            candidates: actionInfo.candidates.slice(0, 8).map(candidate => ({
-                source: candidate.source,
-                score: candidate.score,
-                target: candidate.target,
-                postBack: candidate.postBack
-            }))
-        });
-        showBadge('Connecteur WEDA : ouverture consultation...');
-        const triggerReport = await triggerWedaNewConsultationAction(action);
-        logEvent(triggerReport.triggered ? 'info' : 'warning', 'connector_open_consultation_triggered', 'Déclenchement ouverture consultation WEDA.', {
-            jobId: job.jobId,
-            attempts,
-            actionSource: action.source,
-            triggerReport
-        });
-
-        if (!triggerReport.triggered) {
-            showBadge('Connecteur WEDA : ouverture consultation impossible automatiquement.', true);
-            updatePendingConnectorJob({
-                phase: 'manual_open_consultation',
-                openAttempts: attempts,
-                message: 'Déclenchement automatique consultation impossible.'
-            });
-            return false;
+        const report = await triggerWedaNewConsultationAction(actionInfo.action || fallbackAction);
+        if (!report.triggered) {
+            updatePendingConnectorJob(job, { phase: 'manual_open_consultation' });
+            showBadge('Connecteur WEDA : ouvre une consultation, le transfert reprendra.', true);
+        } else {
+            showBadge('Connecteur WEDA : ouverture de la consultation…');
         }
-
-        const opened = await waitFor(() => isWedaConsultationPage(), CONNECTOR_CONSULTATION_OPEN_TIMEOUT_MS, 300);
-        if (opened) {
-            updatePendingConnectorJob({ phase: 'import_result', message: 'Consultation ouverte.' });
-            return true;
-        }
-
-        let formFallbackReport = null;
-        if (action.postBack && action.postBack.eventTarget) {
-            const okFormSubmit = submitPostBackForm(action.postBack.eventTarget, action.postBack.eventArgument || '');
-            formFallbackReport = { okFormSubmit };
-            if (okFormSubmit) {
-                const openedAfterFormFallback = await waitFor(() => isWedaConsultationPage(), 8000, 300);
-                if (openedAfterFormFallback) {
-                    updatePendingConnectorJob({ phase: 'import_result', message: 'Consultation ouverte.' });
-                    return true;
-                }
-            }
-        }
-
-        const latest = updatePendingConnectorJob({
-            phase: attempts >= 3 ? 'manual_open_consultation' : 'open_consultation',
-            openAttempts: attempts,
-            message: attempts >= 3
-                ? 'Ouverture automatique consultation non confirmée.'
-                : 'Ouverture consultation non confirmée, nouvelle tentative possible.'
-        });
-        logEvent(attempts >= 3 ? 'error' : 'warning', 'connector_open_consultation_timeout', 'Consultation WEDA non détectée après déclenchement.', {
-            ...latest,
-            triggerReport,
-            formFallbackReport,
-            actionSource: action.source,
-            actionPostBack: action.postBack || null
-        });
-        return false;
     }
 
-    async function returnHomeWedaConnector(job) {
-        if (isWedaPatientHomePage()) return true;
-        logEvent('info', 'connector_return_home_start', 'Retour accueil WEDA demandé.', {
-            jobId: job && job.jobId,
-            href: location.href
-        });
-
-        let triggered = false;
-        if (isWedaConsultationPage()) {
-            triggered = callPostBack(POSTBACK_MENU_EVENTTARGET_WEDA, POSTBACK_RETURN_HOME_WEDA)
-                || callPostBack(POSTBACK_MENU_GENERAL_EVENTTARGET_WEDA, POSTBACK_RETURN_HOME_GENERAL_WEDA)
-                || callPostBack(POSTBACK_MENU_GENERAL_EVENTTARGET_WEDA, POSTBACK_RETURN_HOME_GENERAL_ALT_WEDA);
-        }
-
-        if (!triggered) {
-            const home = findWedaHomeButton();
-            if (home) triggered = clickElementForWeda(home);
-        }
-
-        if (!triggered) {
-            logEvent('warning', 'connector_return_home_missing', 'Retour accueil WEDA non déclenché.', {
-                jobId: job && job.jobId,
-                href: location.href
-            });
-            showBadge('Résultat inséré. Retour accueil WEDA à faire manuellement.', true);
-            return false;
-        }
-
-        showBadge('Résultat inséré. Retour accueil WEDA...');
-        await waitFor(() => isWedaPatientHomePage(), 12000, 400);
-        return true;
+    function triggerConnectorReturnHome(job) {
+        requireConnectorPage(job, true);
+        return callPostBack(POSTBACK_MENU_EVENTTARGET_WEDA, POSTBACK_RETURN_HOME_WEDA)
+            || callPostBack(POSTBACK_MENU_GENERAL_EVENTTARGET_WEDA, POSTBACK_RETURN_HOME_GENERAL_WEDA)
+            || callPostBack(POSTBACK_MENU_GENERAL_EVENTTARGET_WEDA, POSTBACK_RETURN_HOME_GENERAL_ALT_WEDA)
+            || clickElementForWeda(findWedaHomeButton());
     }
 
-    async function expandWedaHistoryForContext() {
+    async function expandWedaHistoryForContext(guard, onClick, initialClicks = 0) {
         if (!isWedaPatientHomePage()) {
             logEvent('info', 'context_expand_skipped', 'Dépliage contexte ignoré : page patient WEDA non détectée.', {
                 href: location.href
@@ -1168,23 +1262,25 @@
             return { clicks: 0, reason: 'not_patient_home' };
         }
 
-        let clicks = 0;
+        let clicks = initialClicks;
         let lastLength = getVisibleWedaTextDeep().length;
 
         while (clicks < MAX_WEDA_SUITE_CLICKS) {
+            guard();
             const button = getWedaSuiteButton();
             if (!button || !isElementVisibleEnough(button)) {
                 return { clicks, reason: 'no_visible_suite_button' };
             }
 
             clicks += 1;
+            if (onClick) onClick(clicks);
             logEvent('info', 'context_suite_click', 'Clic Suite WEDA avant collecte du contexte.', {
                 click: clicks,
                 beforeLength: lastLength,
                 button: describeElement(button)
             });
             showBadge('Dépliage historique WEDA pour contexte...');
-            clickElementForWeda(button);
+            if (!clickElementForWeda(button)) break;
             await sleep(WEDA_SUITE_CLICK_DELAY_MS);
 
             const nextLength = getVisibleWedaTextDeep().length;
@@ -1217,9 +1313,97 @@
         };
     }
 
+    function readContextWorker(id) {
+        try {
+            const worker = JSON.parse(localStorage.getItem(CONTEXT_WORKER_PREFIX + id) || 'null');
+            return worker && worker.deadline >= Date.now() ? worker : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function writeContextWorker(id, worker) {
+        localStorage.setItem(CONTEXT_WORKER_PREFIX + id, JSON.stringify(worker));
+    }
+
+    async function collectContextInBackground(patientId, options, guard) {
+        if (typeof GM_openInTab !== 'function') {
+            throw new Error('Mets à jour le pont Tampermonkey pour ouvrir l’historique en arrière-plan.');
+        }
+        const id = crypto.randomUUID();
+        const worker = {
+            patientId,
+            connectorJobId: options.connectorJobId || '',
+            contextRequestId: options.contextRequestId || '',
+            status: 'pending',
+            deadline: Date.now() + CONTEXT_WORKER_TIMEOUT_MS,
+        };
+        let tab;
+        try {
+            writeContextWorker(id, worker);
+            const url = patientHomeUrl(patientId);
+            url.hash = 'DRFLOW_WEDA_CONTEXT=' + id;
+            tab = GM_openInTab(url.href, { active: false, insert: true, setParent: true });
+            while (Date.now() <= worker.deadline) {
+                guard();
+                const result = readContextWorker(id);
+                if (result && result.status === 'done') {
+                    return { patient_id: patientId, visible_text_length: result.visibleTextLength };
+                }
+                if (result && result.status === 'error') {
+                    throw new Error('L’historique WEDA n’a pas pu être lu en arrière-plan.');
+                }
+                await sleep(250);
+            }
+            throw new Error('La lecture de l’historique WEDA a dépassé le délai.');
+        } finally {
+            try { localStorage.removeItem(CONTEXT_WORKER_PREFIX + id); } catch (_) {}
+            try { if (tab && !tab.closed) tab.close(); } catch (_) {}
+        }
+    }
+
+    async function runContextWorker(id) {
+        const worker = readContextWorker(id);
+        if (!worker || worker.status !== 'pending') {
+            window.close();
+            return;
+        }
+        const guard = () => {
+            if (!readContextWorker(id) || !isWedaPatientHomePage()) {
+                throw new Error('Onglet de collecte WEDA devenu indisponible.');
+            }
+            assertWedaPatient(worker.patientId);
+        };
+        try {
+            guard();
+            const context = await sendContext({
+                source: 'background_history',
+                patientId: worker.patientId,
+                connectorJobId: worker.connectorJobId,
+                contextRequestId: worker.contextRequestId,
+                skipDelay: true,
+                silent: true,
+                guard,
+                initialClicks: worker.suiteClicks || 0,
+                onHistoryClick: clicks => writeContextWorker(id, { ...worker, suiteClicks: clicks }),
+            });
+            guard();
+            writeContextWorker(id, { ...worker, status: 'done', visibleTextLength: context.visible_text_length });
+        } catch (_) {
+            if (readContextWorker(id)) writeContextWorker(id, { ...worker, status: 'error' });
+        } finally {
+            window.close();
+        }
+    }
+
     async function sendContext(options = {}) {
-        const skipDelay = !!(options && options.skipDelay);
-        const source = options && options.source ? String(options.source) : 'manual';
+        const skipDelay = !!options.skipDelay;
+        const source = String(options.source || 'manual');
+        const recording = readPendingConnectorJob();
+        const implicitJob = isConnectorRecording(recording) && (ownsConnectorJob(recording)
+            || (!recording.patientId && isPreferredWedaContextTab()));
+        const connectorJobId = options.connectorJobId || (implicitJob ? recording.jobId : '');
+        if (options.guard) options.guard();
         logEvent('info', 'context_collect_start', 'Collecte du contexte WEDA demandée.', {
             isPatientHome: isWedaPatientHomePage(),
             isConsultation: isWedaConsultationPage(),
@@ -1227,12 +1411,33 @@
             source,
             skipDelay
         });
-        const delaySeconds = await getContextCaptureDelaySeconds();
+        const delaySeconds = skipDelay ? 0 : await getContextCaptureDelaySeconds();
         if (!skipDelay) {
             await waitBeforeContextCapture(delaySeconds);
         }
-        const expandReport = await expandWedaHistoryForContext();
+        const patientId = options.patientId || extractPatDk(location.href);
+        const pending = readPendingConnectorJob();
+        if (implicitJob && !options.connectorJobId && pending?.jobId !== connectorJobId) throw new ConnectorPageChanged();
+        if (connectorJobId === pending?.jobId && !pending.patientId && isPreferredWedaContextTab()) {
+            writePendingConnectorJob({ ...pending, tabId: connectorTabId });
+        }
+        const guard = () => {
+            assertWedaPatient(patientId);
+            if (options.guard) options.guard();
+        };
+        guard();
+        if (!isWedaPatientHomePage() && !isWedaConsultationPage() && !isWedaFsePage()) {
+            throw new Error('Ouvre l’accueil, la consultation ou la FSE du dossier WEDA.');
+        }
+        if (options.background || !isWedaPatientHomePage()) {
+            const context = await collectContextInBackground(patientId, { ...options, connectorJobId }, guard);
+            if (!options.silent) showBadge('Historique WEDA envoyé à DrFloW depuis l’onglet de travail.');
+            return context;
+        }
+        const expandReport = await expandWedaHistoryForContext(guard, options.onHistoryClick, options.initialClicks);
+        guard();
         const context = extractContext(expandReport);
+        if (!context.visible_text.trim()) throw new Error('L’historique WEDA est vide ou inaccessible.');
         logEvent('info', 'send_context_start', 'Envoi du contexte WEDA vers l’application.', {
             patient_id: context.patient_id,
             patient_identity: context.patient_identity,
@@ -1242,7 +1447,15 @@
             source,
             skipDelay
         });
-        await requestJson('POST', '/weda/context', context);
+        await requestJson('POST', '/weda/context', {
+            ...context,
+            connector_job_id: connectorJobId,
+            connector_context_request_id: options.contextRequestId || '',
+        });
+        const current = readPendingConnectorJob();
+        if (current?.jobId === connectorJobId && isConnectorRecording(current)) {
+            writePendingConnectorJob({ ...current, patientId, contextReady: true });
+        }
         logEvent('info', 'send_context_done', 'Contexte WEDA envoyé à l’application.', {
             patient_id: context.patient_id,
             source
@@ -1250,7 +1463,7 @@
         if (!options || !options.silent) {
             showBadge('Contexte WEDA envoyé à l’assistant local.');
         }
-        return context;
+        return { patient_id: context.patient_id, visible_text_length: context.visible_text.length };
     }
 
     async function pollWedaContextRefreshRequest() {
@@ -1300,7 +1513,7 @@
                     responder_id: contextRefreshResponderId,
                     status: 'success',
                     patient_id_present: !!context.patient_id,
-                    visible_text_length: String(context.visible_text || '').length,
+                    visible_text_length: context.visible_text_length,
                     page_url: location.href
                 });
                 showBadge('Contexte WEDA relu et actualisé dans DrFloW.');
@@ -1311,7 +1524,7 @@
                     {
                         requestId: request.id,
                         patientIdPresent: !!context.patient_id,
-                        visibleTextLength: String(context.visible_text || '').length
+                        visibleTextLength: context.visible_text_length
                     }
                 );
             } catch (error) {
@@ -3105,7 +3318,7 @@
         resetStructuredWedaCorrections();
         const pressures = extractWedaBloodPressuresFromText(text);
         const report = {
-            version: '0.5.14',
+            version: SCRIPT_VERSION,
             timestamp: Date.now(),
             context,
             fields: {
@@ -3194,9 +3407,10 @@
         return true;
     }
 
-    async function fillSimpleWedaStructuredField(selector, name, value) {
+    async function fillSimpleWedaStructuredField(guard, selector, name, value) {
         if (!value) return { name, selector, value: null, status: 'no_value' };
         const field = await waitForWedaElementBySelector(selector, name, WEDA_STRUCTURED_FIELD_TIMEOUT_MS);
+        guard();
         if (!field) return { name, selector, value, status: 'missing_field' };
         if (!wedaFieldIsEmpty(field)) {
             return {
@@ -3211,7 +3425,7 @@
         return { name, selector, value, status: ok ? 'filled' : 'failed', target: describeElement(field) };
     }
 
-    async function fillWedaBloodPressureFromReport(fields) {
+    async function fillWedaBloodPressureFromReport(guard, fields) {
         const data = fields || {};
         const results = [];
 
@@ -3220,6 +3434,7 @@
                 waitForWedaElementBySelector(SELECTOR_WEDA_BP_SYS, 'tension systolique WEDA', WEDA_STRUCTURED_FIELD_TIMEOUT_MS),
                 waitForWedaElementBySelector(SELECTOR_WEDA_BP_DIA, 'tension diastolique WEDA', WEDA_STRUCTURED_FIELD_TIMEOUT_MS)
             ]);
+            guard();
 
             if (!sysField || !diaField) {
                 results.push({
@@ -3253,6 +3468,7 @@
 
         if (data.homeBloodPressure) {
             results.push(await fillSimpleWedaStructuredField(
+                guard,
                 SELECTOR_WEDA_BP_HOME,
                 'automesure tensionnelle',
                 data.homeBloodPressure
@@ -3262,26 +3478,27 @@
         return results;
     }
 
-    async function fillStructuredWedaFieldsFromReport(report) {
+    async function fillStructuredWedaFieldsFromReport(report, guard) {
         const fields = report && report.fields ? report.fields : {};
+        const fill = (selector, name, value) => fillSimpleWedaStructuredField(guard, selector, name, value);
         const tasks = [
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_WEIGHT, 'poids', fields.weight),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_HEIGHT, 'taille', fields.height),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_TEMPERATURE, 'température', fields.temperature),
-            fillWedaBloodPressureFromReport(fields),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_TOBACCO, 'tabac', fields.tobacco),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_ALCOHOL, 'alcool', fields.alcohol),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_FEET_EXAM, 'examen des pieds / podologue', fields.feetExam),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_HEMOCULT, 'hémocult', fields.hemocult),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_PAP_SMEAR, 'frottis', fields.papSmear),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_MAMMOGRAPHY, 'mammographie', fields.mammography),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_DENTIST, 'dentiste', fields.dentist),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_DTP, 'DTP', fields.dtp),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_HPV, 'papillomavirus / Gardasil', fields.hpv),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_FUNDUS, 'fond d’œil / ophtalmo', fields.fundus),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_CARDIOLOGIST, 'cardiologue', fields.cardiologist),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_MMS, 'MMS', fields.mms),
-            fillSimpleWedaStructuredField(SELECTOR_WEDA_MADRS, 'MADRS', fields.madrs)
+            fill(SELECTOR_WEDA_WEIGHT, 'poids', fields.weight),
+            fill(SELECTOR_WEDA_HEIGHT, 'taille', fields.height),
+            fill(SELECTOR_WEDA_TEMPERATURE, 'température', fields.temperature),
+            fillWedaBloodPressureFromReport(guard, fields),
+            fill(SELECTOR_WEDA_TOBACCO, 'tabac', fields.tobacco),
+            fill(SELECTOR_WEDA_ALCOHOL, 'alcool', fields.alcohol),
+            fill(SELECTOR_WEDA_FEET_EXAM, 'examen des pieds / podologue', fields.feetExam),
+            fill(SELECTOR_WEDA_HEMOCULT, 'hémocult', fields.hemocult),
+            fill(SELECTOR_WEDA_PAP_SMEAR, 'frottis', fields.papSmear),
+            fill(SELECTOR_WEDA_MAMMOGRAPHY, 'mammographie', fields.mammography),
+            fill(SELECTOR_WEDA_DENTIST, 'dentiste', fields.dentist),
+            fill(SELECTOR_WEDA_DTP, 'DTP', fields.dtp),
+            fill(SELECTOR_WEDA_HPV, 'papillomavirus / Gardasil', fields.hpv),
+            fill(SELECTOR_WEDA_FUNDUS, 'fond d’œil / ophtalmo', fields.fundus),
+            fill(SELECTOR_WEDA_CARDIOLOGIST, 'cardiologue', fields.cardiologist),
+            fill(SELECTOR_WEDA_MMS, 'MMS', fields.mms),
+            fill(SELECTOR_WEDA_MADRS, 'MADRS', fields.madrs)
         ];
 
         const settled = await Promise.allSettled(tasks);
@@ -3339,14 +3556,14 @@
         }, timeoutMs, 90);
     }
 
-    async function openWedaTagGrid() {
+    async function openWedaTagGrid(guard) {
         const visibleGrid = findWedaTagGrid();
         if (visibleGrid && wedaTagGridIsVisible(visibleGrid)) return visibleGrid;
 
         const button = await waitFor(() => findWedaTagPanelButton(), WEDA_TAG_PANEL_TIMEOUT_MS, 90);
         if (!button) return null;
-        clickElementForWeda(button);
-        await sleep(120);
+        guard();
+        if (!clickElementForWeda(button)) return null;
         return waitForWedaTagGrid(WEDA_TAG_PANEL_TIMEOUT_MS);
     }
 
@@ -3376,88 +3593,87 @@
             || null;
     }
 
-    async function addWedaTagByName(tag, existingGrid = null) {
-        const grid = existingGrid && wedaTagGridIsVisible(existingGrid)
-            ? existingGrid
-            : await openWedaTagGrid();
-        if (!grid) return { tag, added: false, reason: 'tag_grid_missing' };
-        const row = findWedaTagRowInGrid(grid, tag);
-        if (!row) return { tag, added: false, reason: 'tag_row_missing' };
-        const link = findWedaTagApplyLink(row);
-        if (!link) return { tag, added: false, reason: 'tag_apply_link_missing', row: describeElement(row) };
-        clickElementForWeda(link);
-        await sleep(WEDA_TAG_APPLY_DELAY_MS);
-        return { tag, added: true, reason: 'clicked', target: describeElement(link) };
+    function isWedaPostBackBusy() {
+        return getAccessibleDocumentsDeep().some(doc => {
+            try {
+                const win = doc === document ? (getTampermonkeyUnsafeWindow() || window) : doc.defaultView;
+                const manager = win?.Sys?.WebForms?.PageRequestManager?.getInstance();
+                return !!manager?.get_isInAsyncPostBack();
+            } catch (_) {
+                return false;
+            }
+        });
     }
 
-    async function applyWedaTagsFromReport(report) {
-        const tags = uniqueArray(report && Array.isArray(report.tags) ? report.tags : [])
-            .filter(tag => WEDA_AVAILABLE_TAGS.includes(tag));
-        const results = [];
-        if (!tags.length) {
-            return { tags, results, added: [], failed: [] };
-        }
+    function waitForWedaIdle(timeoutMs = 4500) {
+        return waitFor(() => !isWedaPostBackBusy(), timeoutMs, 90);
+    }
 
-        let grid = await openWedaTagGrid();
-        if (!grid) {
-            tags.forEach(tag => results.push({ tag, added: false, reason: 'tag_grid_missing' }));
-            return { tags, results, added: [], failed: results.slice() };
-        }
+    function isWedaTagApplied(tag, grid = findWedaTagGrid()) {
+        const row = findWedaTagRowInGrid(grid, tag);
+        const remove = row?.querySelector('[id*="DesaffecterEtiquette"], [id*="SupprimerEtiquette"]');
+        if (remove && !remove.disabled && remove.getAttribute('aria-disabled') !== 'true'
+            && isElementVisibleEnough(remove)) return true;
 
-        for (const tag of tags) {
-            try {
-                const currentGrid = findWedaTagGrid();
-                grid = currentGrid && wedaTagGridIsVisible(currentGrid) ? currentGrid : await openWedaTagGrid();
-                if (!grid) {
-                    results.push({ tag, added: false, reason: 'tag_grid_missing' });
-                    continue;
-                }
-                results.push(await addWedaTagByName(tag, grid));
-            } catch (error) {
-                results.push({
-                    tag,
-                    added: false,
-                    reason: 'error',
-                    error: error && error.message ? error.message : String(error)
-                });
+        const name = normalizeWedaTagName(tag);
+        return getAccessibleDocumentsDeep().some(doc => (
+            Array.from(doc.querySelectorAll('[id*="EvenementUcForm1"] [id*="Etiquette"], [id*="Etiquette"][id*="EvenementUcForm1"]'))
+                .some(element => !grid?.contains(element)
+                    && isElementVisibleEnough(element)
+                    && normalizeWedaTagName(element.innerText || element.textContent) === name)
+        ));
+    }
+
+    async function resumeConnectorTags(job, tags) {
+        const guard = () => requireConnectorPage(job, true);
+        const states = { ...guard().tagStates };
+        const saveProgress = () => updatePendingConnectorJob(job, { tagStates: { ...states } });
+        for (const [index, tag] of tags.entries()) {
+            guard();
+            if (states[index] === 'confirmed') continue;
+            if (isWedaTagApplied(tag)) {
+                states[index] = 'confirmed';
+                saveProgress();
+                continue;
+            }
+            // A reload can interrupt a click before its outcome is visible. Only retry other tags.
+            if (states[index]) continue;
+            if (!await waitForWedaIdle()) return false;
+
+            const grid = await openWedaTagGrid(guard);
+            guard();
+            const row = findWedaTagRowInGrid(grid, tag);
+            const link = findWedaTagApplyLink(row);
+            if (isWedaTagApplied(tag, grid)) {
+                states[index] = 'confirmed';
+                saveProgress();
+                continue;
+            }
+            if (!link || !isElementVisibleEnough(link)) {
+                states[index] = 'unavailable';
+                saveProgress();
+                continue;
+            }
+
+            states[index] = 'attempted';
+            saveProgress();
+            if (!clickElementForWeda(link)) {
+                states[index] = 'unavailable';
+                saveProgress();
+                continue;
+            }
+            await waitFor(() => isWedaTagApplied(tag), WEDA_TAG_APPLY_DELAY_MS, 90);
+            if (!await waitForWedaIdle()) return false;
+            guard();
+            if (isWedaTagApplied(tag)) {
+                states[index] = 'confirmed';
+                saveProgress();
             }
         }
-        return {
-            tags,
-            results,
-            added: results.filter(result => result && result.added),
-            failed: results.filter(result => result && !result.added)
-        };
-    }
 
-    async function runStructuredWedaAutomationFromText(text, options = {}) {
-        const source = options && options.source ? String(options.source) : '';
-        const report = createStructuredWedaReportFromText(text, { source });
-        const fields = await fillStructuredWedaFieldsFromReport(report);
-        const tags = await applyWedaTagsFromReport(report);
-        const filledNames = fields.filled.map(result => result.name).filter(Boolean);
-        const addedTags = tags.added.map(result => result.tag).filter(Boolean);
-
-        logEvent('info', 'structured_weda_automation_done', 'Complétion structurée WEDA terminée.', {
-            source,
-            detectedFields: fields.detected.map(result => ({
-                name: result.name,
-                value: result.value,
-                status: result.status
-            })),
-            filledFields: filledNames,
-            missingFields: fields.missing.map(result => result.name),
-            detectedTags: tags.tags,
-            addedTags,
-            failedTags: tags.failed,
-            corrections: report.corrections
-        });
-
-        if (!(options && options.silent) && (filledNames.length || addedTags.length)) {
-            showBadge('Connecteur WEDA : champs structurés/tags complétés.');
-        }
-
-        return { report, fields, tags };
+        const tagsToCheck = tags.filter((_, index) => states[index] !== 'confirmed').length;
+        updatePendingConnectorJob(job, { phase: 'ready_to_save', tagsToCheck });
+        return true;
     }
 
     function findWedaInterrogatoireEditableTarget() {
@@ -4136,6 +4352,11 @@
             if (!doc || doc.__GEMMA_WEDA_ASSISTANT_EDITABLE_TRACKER__) return;
             doc.__GEMMA_WEDA_ASSISTANT_EDITABLE_TRACKER__ = true;
 
+            doc.addEventListener('keydown', handleConnectorShortcut, true);
+            doc.addEventListener('load', event => {
+                if (event.target?.matches?.('iframe,frame')) installEditableTracker();
+            }, true);
+
             ['focusin', 'mousedown', 'mouseup', 'keyup', 'input'].forEach(type => {
                 doc.addEventListener(type, event => {
                     rememberEditableTarget(event.target, type);
@@ -4150,222 +4371,235 @@
         });
     }
 
-    async function importLatestResult(options = {}) {
-        const source = options && options.source ? String(options.source) : 'manual';
-        const currentPatientId = extractPatDk(location.href);
-        logEvent('info', 'import_start', 'Import WEDA demandé.', {
-            currentPatientId,
-            rememberedTarget: lastEditableTarget ? lastEditableTarget.description : null,
-            source
-        });
-        const response = await requestJson(
-            'GET',
-            '/weda/latest-result?patient_id=' + encodeURIComponent(currentPatientId)
-        );
+    async function fetchConnectorResult(job) {
+        requireConnectorPage(job);
+        if (!job.requestId) throw new Error('Aucun résultat identifié pour cette dictée.');
+        if (connectorResultCache?.jobId === job.jobId
+            && connectorResultCache.request.id === job.requestId
+            && samePatient(connectorResultCache.request.patient_id, job.patientId)) {
+            return connectorResultCache.request;
+        }
+        const response = await requestJson('GET', '/weda/latest-result?'
+            + new URLSearchParams({ patient_id: job.patientId, request_id: job.requestId }));
+        requireConnectorPage(job);
         const request = response.request;
-
-        if (!request || !request.result_text) {
-            logEvent('warning', 'import_no_result', 'Aucun résultat préparé dans l’application.', {
-                currentPatientId,
-                response
-            });
-            showBadge('Aucun résultat préparé dans l’assistant local.', true);
-            return { inserted: false, reason: 'no_result', request: null };
+        if (!request?.result_text || request.id !== job.requestId
+            || !samePatient(job.patientId, request.patient_id) || request.destination !== 'connector_auto') {
+            throw new Error('Le résultat exact de la dictée est indisponible dans DrFloW.');
         }
+        connectorResultCache = { jobId: job.jobId, request };
+        return request;
+    }
 
-        const resultHtml = String(request.result_html || request.resultHtml || '');
-        if (request.patient_id && currentPatientId && !samePatient(request.patient_id, currentPatientId)) {
-            logEvent('error', 'import_patient_mismatch', 'Import bloqué : patient différent.', {
-                request_id: request.id,
-                expected_patient_id: request.patient_id,
-                current_patient_id: currentPatientId
-            });
-            await requestJson('POST', '/weda/import-status', {
-                status: 'blocked_patient_mismatch',
-                request_id: request.id,
-                expected_patient_id: request.patient_id,
-                current_patient_id: currentPatientId,
-                page_url: location.href
-            });
-            showBadge(
-                'Import bloqué : le patient WEDA actif ne correspond pas au résultat préparé.\n' +
-                'Attendu : ' + request.patient_id + '\n' +
-                'Actuel : ' + currentPatientId,
-                true
-            );
-            return { inserted: false, reason: 'patient_mismatch', request };
-        }
+    function normalizeNoteForComparison(text) {
+        return String(text || '').normalize('NFC')
+            .replace(/[\u200B-\u200D\uFEFF]/g, '')
+            .replace(/[•▪◦]/g, '-')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
 
-        const connectorImportKey = getConnectorImportKey(request, currentPatientId, source);
-        const alreadyImported = getConnectorImportedRequest(connectorImportKey);
-        if (alreadyImported) {
-            logEvent('info', 'connector_duplicate_import_skipped', 'Import connecteur déjà effectué pour ce résultat.', {
-                request_id: request.id,
-                connectorImportKey,
-                alreadyImported
-            });
-            return {
-                inserted: true,
-                reason: 'duplicate_import_already_done',
-                duplicateSkipped: true,
-                request,
-                targetInfo: null,
-                medicoLegalResult: null
-            };
-        }
+    function editorContainsConnectorNote(target, request) {
+        if (!target) return false;
+        const expected = normalizeNoteForComparison(request.result_text);
+        return !!expected && normalizeNoteForComparison(editorVisibleText(target)).includes(expected);
+    }
 
-        const importLock = acquireConnectorImportLock(connectorImportKey);
-        if (connectorImportKey && !importLock) {
-            logEvent('warning', 'connector_duplicate_import_in_progress', 'Import connecteur déjà en cours pour ce résultat.', {
-                request_id: request.id,
-                connectorImportKey
-            });
-            return {
-                inserted: false,
-                reason: 'duplicate_import_in_progress',
-                duplicateSkipped: true,
-                request,
-                targetInfo: null,
-                medicoLegalResult: null
-            };
-        }
+    function patientHomeShowsNote(request) {
+        const expected = normalizeNoteForComparison(request.result_text);
+        return isWedaPatientHomePage() && expected.length >= 24
+            && getAccessibleDocumentsDeep().some(doc => (
+                normalizeNoteForComparison(doc.body?.innerText).includes(expected)
+            ));
+    }
 
+    async function waitForConnectorEditor(job) {
+        requireConnectorPage(job, true);
+        const target = await waitFor(() => {
+            requireConnectorPage(job, true);
+            const info = getEditableTarget({ preferInterrogatoire: true, requireInterrogatoire: true });
+            return info.element ? info : null;
+        }, CONNECTOR_EDITOR_TIMEOUT_MS, 150);
+        requireConnectorPage(job, true);
+        return target;
+    }
+
+    async function reportConnectorImport(job, status) {
+        requireConnectorPage(job);
         try {
-            const requireInterrogatoire = source === 'connector_auto';
-            const targetInfo = getEditableTarget({
-                preferInterrogatoire: requireInterrogatoire,
-                requireInterrogatoire
-            });
-            logEvent('info', 'import_target_resolved', 'Résolution du champ cible WEDA.', {
-                request_id: request.id,
-                target: targetInfo.target,
-                reason: targetInfo.reason,
-                rememberedReason: targetInfo.rememberedReason || '',
-                rememberedAgeMs: targetInfo.rememberedAgeMs || 0,
-                candidatesCount: targetInfo.candidatesCount || 0,
-                candidates: targetInfo.candidates || []
-            });
-
-            const inserted = insertIntoTarget(targetInfo, request.result_text, resultHtml);
-            const medicoLegalResult = inserted
-                ? addMedicoLegalPhraseToClinicalExamField(targetInfo.element, { source, silent: !!(options && options.silent) })
-                : null;
-            let structuredWedaResult = null;
-            if (inserted && source === 'connector_auto') {
-                try {
-                    structuredWedaResult = await runStructuredWedaAutomationFromText(request.result_text, {
-                        source,
-                        silent: !!(options && options.silent)
-                    });
-                } catch (error) {
-                    structuredWedaResult = {
-                        error: error && error.message ? error.message : String(error)
-                    };
-                    logEvent('error', 'structured_weda_automation_error', 'Erreur complétion structurée WEDA.', {
-                        request_id: request.id,
-                        source,
-                        error: structuredWedaResult.error,
-                        stack: error && error.stack ? String(error.stack).slice(0, 1200) : ''
-                    });
-                }
-            }
-            if (inserted) {
-                markConnectorRequestImported(connectorImportKey, {
-                    requestId: request.id || '',
-                    patientId: currentPatientId || '',
-                    pageUrl: location.href,
-                    source
-                });
-            } else {
-                copyImportResultToClipboard(request.result_text, resultHtml);
-            }
-
             await requestJson('POST', '/weda/import-status', {
-                status: inserted ? 'inserted_active_field' : 'copied_to_clipboard',
-                request_id: request.id,
-                current_patient_id: currentPatientId,
-                page_url: location.href,
-                target: targetInfo.target,
-                target_reason: targetInfo.reason,
-                result_format: resultHtml ? 'html' : 'text',
-                medico_legal_clinical_exam: medicoLegalResult ? {
-                    added: !!medicoLegalResult.added,
-                    already_present: !!medicoLegalResult.alreadyPresent,
-                    reason: medicoLegalResult.reason || '',
-                    target: medicoLegalResult.targetInfo ? medicoLegalResult.targetInfo.target : null,
-                    target_reason: medicoLegalResult.targetInfo ? medicoLegalResult.targetInfo.reason : ''
-                } : null,
-                structured_weda: structuredWedaResult ? {
-                    fields_filled: structuredWedaResult.fields && Array.isArray(structuredWedaResult.fields.filled)
-                        ? structuredWedaResult.fields.filled.map(result => result.name)
-                        : [],
-                    fields_detected: structuredWedaResult.fields && Array.isArray(structuredWedaResult.fields.detected)
-                        ? structuredWedaResult.fields.detected.map(result => ({
-                            name: result.name,
-                            value: result.value,
-                            status: result.status
-                        }))
-                        : [],
-                    tags_detected: structuredWedaResult.tags && Array.isArray(structuredWedaResult.tags.tags)
-                        ? structuredWedaResult.tags.tags
-                        : [],
-                    tags_added: structuredWedaResult.tags && Array.isArray(structuredWedaResult.tags.added)
-                        ? structuredWedaResult.tags.added.map(result => result.tag)
-                        : [],
-                    corrections: structuredWedaResult.report && Array.isArray(structuredWedaResult.report.corrections)
-                        ? structuredWedaResult.report.corrections
-                        : [],
-                    error: structuredWedaResult.error || ''
-                } : null,
-                source
+                status,
+                request_id: job.requestId,
+                current_patient_id: job.patientId,
+                source: 'connector_auto',
+                tags_to_check: Number(job.tagsToCheck || 0),
             });
-
-            logEvent(inserted ? 'info' : 'warning', inserted ? 'import_inserted' : 'import_copied_to_clipboard', inserted
-                ? 'Résultat inséré dans le champ WEDA.'
-                : 'Aucun champ fiable : résultat copié dans le presse-papiers.', {
-                request_id: request.id,
-                target: targetInfo.target,
-                target_reason: targetInfo.reason,
-                result_length: String(request.result_text || '').length,
-                result_html_length: resultHtml.length,
-                medicoLegalResult: medicoLegalResult ? {
-                    added: !!medicoLegalResult.added,
-                    alreadyPresent: !!medicoLegalResult.alreadyPresent,
-                    reason: medicoLegalResult.reason || '',
-                    target: medicoLegalResult.targetInfo ? medicoLegalResult.targetInfo.target : null,
-                    targetReason: medicoLegalResult.targetInfo ? medicoLegalResult.targetInfo.reason : ''
-                } : null,
-                structuredWedaResult: structuredWedaResult ? {
-                    fieldsFilled: structuredWedaResult.fields && Array.isArray(structuredWedaResult.fields.filled)
-                        ? structuredWedaResult.fields.filled.map(result => result.name)
-                        : [],
-                    tagsAdded: structuredWedaResult.tags && Array.isArray(structuredWedaResult.tags.added)
-                        ? structuredWedaResult.tags.added.map(result => result.tag)
-                        : [],
-                    error: structuredWedaResult.error || ''
-                } : null,
-                source
+        } catch (_) {
+            logEvent('warning', 'connector_import_status_unavailable', 'Statut WEDA non transmis à DrFloW.', {
+                status,
             });
-
-            if (!options || !options.silent) {
-                let successMessage = 'Résultat inséré dans le champ actif.';
-                if (inserted && medicoLegalResult && medicoLegalResult.added) {
-                    successMessage = 'Résultat inséré. Phrase ajoutée dans Examen Clinique.';
-                } else if (inserted && medicoLegalResult && medicoLegalResult.alreadyPresent) {
-                    successMessage = 'Résultat inséré. Phrase déjà présente dans Examen Clinique.';
-                } else if (inserted && medicoLegalResult && !medicoLegalResult.added) {
-                    successMessage = 'Résultat inséré. Phrase Examen Clinique non ajoutée : voir logs.';
-                }
-                showBadge(
-                    inserted
-                        ? successMessage
-                        : 'Aucun champ actif fiable : résultat copié dans le presse-papiers.'
-                );
-            }
-            return { inserted, reason: inserted ? 'inserted' : 'copied_to_clipboard', request, targetInfo, medicoLegalResult, structuredWedaResult };
-        } finally {
-            releaseConnectorImportLock(importLock);
         }
+    }
+
+    async function insertConnectorNote(job, request) {
+        const target = await waitForConnectorEditor(job);
+        const importKey = getConnectorImportKey(request);
+        if (!editorContainsConnectorNote(target?.element, request)) {
+            if (job.phase === 'inserting_note' || getConnectorImportedRequest(importKey)) {
+                updatePendingConnectorJob(job, { phase: 'manual_review' });
+                await reportConnectorImport(job, 'insert_unconfirmed');
+                showBadge('Insertion à vérifier dans WEDA. Le transfert automatique est en pause.', true);
+                return false;
+            }
+            if (!target) {
+                updatePendingConnectorJob(job, { phase: 'manual_import' });
+                if (transferWorkerId) {
+                    await reportConnectorImport(job, 'insert_unconfirmed');
+                    showBadge('Champ Interrogatoire introuvable. Ouvre le champ puis utilise Importer résultat.', true);
+                } else {
+                    copyImportResultToClipboard(request.result_text, request.result_html || '');
+                    await reportConnectorImport(job, 'copied_to_clipboard');
+                    showBadge('Champ Interrogatoire introuvable. Note copiée dans le presse-papiers.', true);
+                }
+                return false;
+            }
+
+            job = updatePendingConnectorJob(job, { phase: 'inserting_note', consultationPage: connectorPageKey() });
+            insertIntoTarget(target, request.result_text, request.result_html || '');
+            requireConnectorPage(job, true);
+            if (!editorContainsConnectorNote(target.element, request)) {
+                updatePendingConnectorJob(job, { phase: 'manual_review' });
+                await reportConnectorImport(job, 'insert_unconfirmed');
+                showBadge('Insertion à vérifier dans WEDA. Le transfert automatique est en pause.', true);
+                return false;
+            }
+        }
+
+        markConnectorRequestImported(importKey, { requestId: request.id, source: 'connector_auto' });
+        updatePendingConnectorJob(job, { phase: 'structured_fields', consultationPage: connectorPageKey() });
+        await reportConnectorImport(job, 'inserted_active_field');
+        showBadge('Note insérée dans WEDA.');
+        return true;
+    }
+
+    async function requireInsertedConnectorNote(job, request) {
+        const target = await waitForConnectorEditor(job);
+        if (!editorContainsConnectorNote(target?.element, request)) {
+            updatePendingConnectorJob(job, { phase: 'manual_review' });
+            await reportConnectorImport(job, 'insert_unconfirmed');
+            showBadge('Note introuvable dans cette consultation. Insertion à vérifier.', true);
+            return null;
+        }
+        return target;
+    }
+
+    async function startConnectorSave(job, request) {
+        if (!await waitForWedaIdle()) return;
+        const target = await requireInsertedConnectorNote(job, request);
+        if (!target) return;
+        if (job.autoReturnHome === false) {
+            await reportConnectorImport(job, 'inserted_active_field');
+            if (transferWorkerId) updatePendingConnectorJob(job, { phase: 'manual_save' });
+            else clearPendingConnectorJob(job);
+            showBadge('Note insérée. La consultation reste ouverte pour vérification et sauvegarde.');
+            return;
+        }
+
+        const autosave = getWedaElementBySelector(SELECTOR_WEDA_AUTOSAVE);
+        const useAutosave = !!autosave && !autosave.disabled;
+        const next = updatePendingConnectorJob(job, {
+            phase: 'saving',
+            saveRequestedAt: Date.now(),
+            saveMethod: useAutosave ? 'autosave' : 'return_home',
+        });
+        showBadge('Note insérée. Sauvegarde WEDA en cours…');
+        if (useAutosave && clickElementForWeda(autosave)) {
+            if (isWedaPostBackBusy() && await waitForWedaIdle()) {
+                updatePendingConnectorJob(next, { savePostBackCompleted: true });
+            }
+            return;
+        }
+        updatePendingConnectorJob(next, { saveMethod: 'return_home' });
+        triggerConnectorReturnHome(next);
+    }
+
+    async function checkConnectorSave(job, request) {
+        requireConnectorPage(job);
+        if (isWedaPatientHomePage() && !job.homeAlreadyShowsNote && patientHomeShowsNote(request)) {
+            await reportConnectorImport(job, 'saved');
+            if (transferWorkerId) updatePendingConnectorJob(job, { phase: 'saved' });
+            else clearPendingConnectorJob(job);
+            showBadge(job.tagsToCheck
+                ? 'Note enregistrée dans WEDA. Étiquettes à vérifier : ' + job.tagsToCheck + '.'
+                : 'Note enregistrée dans WEDA.');
+            if (transferWorkerId) window.close();
+            return;
+        }
+        const elapsed = Date.now() - Number(job.saveRequestedAt || 0);
+        if (job.phase === 'saving' && elapsed < CONNECTOR_SAVE_TIMEOUT_MS) {
+            if (job.saveMethod === 'autosave' && (job.savePostBackCompleted || elapsed >= 1500)
+                && isWedaConsultationPage() && !isWedaPostBackBusy()) {
+                const target = await requireInsertedConnectorNote(job, request);
+                if (!target) return;
+                updatePendingConnectorJob(job, { saveMethod: 'return_home' });
+                triggerConnectorReturnHome(job);
+            }
+            return;
+        }
+        updatePendingConnectorJob(job, { phase: 'save_unconfirmed', saveCheckPage: contextRefreshResponderId });
+        await reportConnectorImport(job, 'save_unconfirmed');
+        showBadge('Note insérée. Enregistrement WEDA à vérifier.', true);
+    }
+
+    async function importLatestResult() {
+        const currentPatientId = extractPatDk(location.href);
+        assertWedaPatient(currentPatientId);
+        const job = readPendingConnectorJob();
+        if (transferWorkerId && (!job || !ownsConnectorJob(job) || !samePatient(job.patientId, currentPatientId))) {
+            showBadge('Le dossier de cet onglet de transfert doit être vérifié.', true);
+            return;
+        }
+        if (job?.requestId && samePatient(job.patientId, currentPatientId)) {
+            if (job.phase === 'manual_import' && ownsConnectorJob(job)) {
+                updatePendingConnectorJob(job, { phase: 'import_result' });
+                await continueConnectorPendingJob('manual_import');
+                return;
+            }
+            if (!['error', 'worker_unavailable', 'saved'].includes(job.phase)) {
+                showBadge('Un transfert DrFloW est déjà suivi pour ce dossier. Vérifie la consultation.', true);
+                return;
+            }
+        }
+
+        const response = await requestJson('GET', '/weda/latest-result?'
+            + new URLSearchParams({ patient_id: currentPatientId }));
+        assertWedaPatient(currentPatientId);
+        const request = response.request;
+        if (response.patient_matches === false
+            || (request?.patient_id && !samePatient(request.patient_id, currentPatientId))) {
+            showBadge('Le résultat préparé appartient à un autre dossier WEDA.', true);
+            return;
+        }
+        if (!request?.result_text) {
+            showBadge('Aucun résultat préparé dans DrFloW.', true);
+            return;
+        }
+        if (getConnectorImportedRequest(getConnectorImportKey(request))) {
+            showBadge('Cette note a déjà été insérée. Vérifie la consultation avant de la coller à nouveau.', true);
+            return;
+        }
+        const target = getEditableTarget();
+        const inserted = insertIntoTarget(target, request.result_text, request.result_html || '');
+        if (inserted) addMedicoLegalPhraseToClinicalExamField(target.element, { source: 'manual' });
+        else copyImportResultToClipboard(request.result_text, request.result_html || '');
+        await requestJson('POST', '/weda/import-status', {
+            status: inserted ? 'inserted_active_field' : 'copied_to_clipboard',
+            request_id: request.id,
+            current_patient_id: currentPatientId,
+            target: target.target,
+            source: 'manual',
+        });
+        showBadge(inserted ? 'Résultat inséré dans le champ WEDA.' : 'Champ introuvable. Résultat copié.');
     }
 
     function normalizeShortcutName(value) {
@@ -4486,104 +4720,177 @@
         };
     }
 
-    async function startConnectorWorkflow(trigger = 'shortcut') {
-        if (!isWedaPatientHomePage()) {
-            logEvent('warning', 'connector_start_wrong_page', 'Démarrage connecteur refusé hors accueil patient.', {
-                href: location.href,
-                trigger
-            });
-            showBadge('Connecteur WEDA : déclenche depuis l’accueil patient WEDA.', true);
-            return;
-        }
-
-        const settings = await refreshConnectorSettings();
-        if (!settings.enabled) {
-            showBadge('Connecteur WEDA désactivé dans l’application.', true);
-            return;
-        }
-
-        const payload = connectorPayloadFromWeda(trigger);
-        showBadge('Connecteur WEDA : démarrage dictée...');
-        logEvent('info', 'connector_start_request', 'Déclenchement connecteur WEDA.', payload);
-        const response = await requestJson('POST', '/connector/start', payload);
-        const job = response.job || {};
-        if (job.status === 'disabled' || job.status === 'error') {
-            showBadge(job.message || 'Connecteur WEDA non démarré.', true);
-            return;
-        }
-
-        writePendingConnectorJob({
+    function rememberConnectorRecording(job) {
+        const pending = readPendingConnectorJob();
+        const previous = pending?.jobId === job.id ? pending : {};
+        const recording = {
+            ...previous,
             jobId: job.id,
-            phase: 'recording',
-            patientId: payload.patient_id,
-            patientIdentity: payload.patient_identity,
-            sourceUrl: location.href,
-            autoReturnHome: settings.auto_return_home,
-            message: 'Dictée connecteur en cours.',
-            ts: Date.now()
-        });
-
-        showBadge('Connecteur WEDA : dictée démarrée. Collecte contexte programmée...');
-        sendContext({ source: 'connector_start', silent: false }).catch(error => {
-            logEvent('error', 'connector_start_context_error', 'Collecte contexte connecteur en erreur.', {
-                error: error && error.message ? error.message : String(error)
-            });
-            showBadge('Connecteur WEDA : contexte non envoyé. Les logs contiennent le détail.', true);
-        });
+            phase: previous.phase === 'recording_stopped' && job.status === 'recording'
+                ? previous.phase : job.status,
+            tabId: previous.tabId || connectorTabId,
+            patientId: normalizePatientId(job.patient_id) || (previous.contextReady ? previous.patientId : ''),
+            contextReady: !!job.context_captured_at || !!previous.contextReady,
+            contextCaptureAt: Number(job.context_capture_at) * 1000 || previous.contextCaptureAt || Date.now(),
+            autoReturnHome: connectorSettings.auto_return_home,
+        };
+        writePendingConnectorJob(recording);
+        return recording;
     }
 
-    async function stopConnectorWorkflow(trigger = 'shortcut') {
-        const settings = await refreshConnectorSettings();
-        if (!settings.enabled) {
+    function isConnectorRecording(job) {
+        return job?.phase === 'recording' || job?.phase === 'recording_stopped';
+    }
+
+    async function findConnectorRecording() {
+        const pending = readPendingConnectorJob();
+        if (isConnectorRecording(pending)) return pending;
+        if (isTransferRunning(pending)) return null;
+
+        const { job } = await requestJson('GET', '/connector/status');
+        const current = readPendingConnectorJob();
+        if (isConnectorRecording(current)) return current;
+        if (isTransferRunning(current)) return null;
+        if (!job?.id || !['recording', 'recording_stopped'].includes(job.status)) return null;
+        return rememberConnectorRecording(job);
+    }
+
+    async function collectConnectorRecordingContext(recording) {
+        if (connectorContextCollection?.jobId === recording.jobId) return connectorContextCollection.promise;
+        const collect = async () => {
+            const requireRecording = () => {
+                const current = readPendingConnectorJob();
+                if (current?.jobId !== recording.jobId || !isConnectorRecording(current)) {
+                    throw new ConnectorPageChanged();
+                }
+                return current;
+            };
+            requireRecording();
+            const { job } = await requestJson('GET', '/connector/status?job_id=' + encodeURIComponent(recording.jobId));
+            requireRecording();
+            if (job?.id !== recording.jobId || !['recording', 'recording_stopped'].includes(job.status)) {
+                throw new ConnectorPageChanged();
+            }
+            const current = rememberConnectorRecording(job);
+            if (current.contextReady) return current;
+            const patientId = current.patientId || extractPatDk(location.href);
+            const guard = () => {
+                const latest = requireRecording();
+                if (latest.patientId && !samePatient(latest.patientId, patientId)) throw new ConnectorPageChanged();
+                assertWedaPatient(patientId);
+            };
+            guard();
+            await sendContext({
+                source: 'connector_context', patientId, connectorJobId: current.jobId,
+                background: true, skipDelay: true, silent: true, guard,
+            });
+            const latest = requireRecording();
+            const selected = { ...latest, patientId, contextReady: true };
+            writePendingConnectorJob(selected);
+            return selected;
+        };
+        const collection = { jobId: recording.jobId, promise: collect() };
+        connectorContextCollection = collection;
+        try {
+            return await collection.promise;
+        } finally {
+            if (connectorContextCollection === collection) connectorContextCollection = null;
+        }
+    }
+
+    async function startConnectorWorkflow(trigger = 'shortcut') {
+        if (!connectorSettings.enabled) {
             showBadge('Connecteur WEDA désactivé dans l’application.', true);
             return;
         }
-
-        const payload = connectorPayloadFromWeda(trigger);
-        if (isWedaPatientHomePage()) {
-            try {
-                await sendContext({ source: 'connector_stop', skipDelay: true, silent: true });
-            } catch (error) {
-                logEvent('warning', 'connector_stop_context_error', 'Capture contexte immédiate avant arrêt échouée.', {
-                    error: error && error.message ? error.message : String(error)
-                });
-            }
+        if (isTransferRunning(readPendingConnectorJob())) {
+            showBadge('Un compte rendu est encore en cours de transfert dans WEDA.', true);
+            return;
         }
-
-        showBadge('Connecteur WEDA : arrêt dictée et envoi LM Studio...');
-        logEvent('info', 'connector_stop_request', 'Arrêt connecteur WEDA.', payload);
-        const response = await requestJson('POST', '/connector/stop', payload);
+        markWedaContextTabActive();
+        showBadge('DrFloW · Ouverture du micro…');
+        const response = await requestJson('POST', '/connector/start', { trigger });
         const job = response.job || {};
-        if (!job.id || job.status === 'error') {
-            showBadge(job.message || 'Connecteur WEDA : arrêt impossible.', true);
+        if (!job.id || job.status !== 'recording') {
+            showBadge(job.message || 'Connecteur WEDA : démarrage impossible.', true);
             return;
         }
 
-        writePendingConnectorJob({
-            jobId: job.id,
-            phase: 'waiting_result',
-            waitStartedAt: Date.now(),
-            patientId: payload.patient_id || job.patient_id || '',
-            patientIdentity: payload.patient_identity || job.patient_identity || '',
-            sourceUrl: location.href,
-            autoReturnHome: settings.auto_return_home,
-            message: 'Attente du résultat LM Studio.',
-            ts: Date.now()
+        const recording = rememberConnectorRecording(job);
+        showBadge('REC · Le patient sera rattaché lors de la collecte du contexte.');
+        setTimeout(() => continueConnectorPendingJob('context_due'), Math.max(0, recording.contextCaptureAt - Date.now()));
+    }
+
+    async function stopConnectorWorkflow(trigger = 'shortcut', framePatientId = '') {
+        const recording = await findConnectorRecording();
+        if (!recording) {
+            showBadge('Connecteur WEDA : aucune dictée WEDA en cours.', true);
+            return;
+        }
+        const payload = connectorPayloadFromWeda(trigger);
+        const currentPatientId = framePatientId || payload.patient_id;
+        const stopOnly = !connectorSettings.enabled || !currentPatientId
+            || !samePatient(currentPatientId, payload.patient_id)
+            || (!!recording.patientId && !samePatient(recording.patientId, currentPatientId));
+
+        showBadge('Connecteur WEDA : arrêt de la dictée…');
+        const response = await requestJson('POST', '/connector/stop', {
+            ...payload,
+            patient_id: currentPatientId,
+            job_id: recording.jobId,
+            stop_only: stopOnly,
+            collect_after_stop: !stopOnly,
         });
-        await continueConnectorPendingJob('stop_shortcut');
+        const job = response.job || {};
+        if (job.status === 'error' || job.id !== recording.jobId
+            || (recording.patientId && !samePatient(job.patient_id, recording.patientId))) {
+            showBadge(job.message || 'L’arrêt de la dictée WEDA n’a pas été confirmé.', true);
+            return;
+        }
+        await withConnectorJobLock(recording.jobId, () => {
+            const current = readPendingConnectorJob();
+            if (current?.jobId !== recording.jobId || !isConnectorRecording(current)) return;
+            if (job.status === 'recording_stopped') {
+                writePendingConnectorJob({ ...current, phase: 'recording_stopped', patientId: normalizePatientId(job.patient_id) });
+                showBadge(job.message || 'Micro arrêté. Reviens au dossier du contexte pour transmettre.');
+                return;
+            }
+            if (stopOnly || !['stopping', 'waiting_transcription_flush', 'waiting_context', 'generating', 'result_ready'].includes(job.status)) {
+                showBadge(job.message || 'L’arrêt de la dictée WEDA n’a pas été confirmé.', true);
+                return;
+            }
+            openTransferWorker({
+                ...current,
+                patientId: normalizePatientId(job.patient_id),
+                tabId: connectorTabId,
+                phase: 'waiting_result',
+                waitStartedAt: Date.now(),
+                autoReturnHome: connectorSettings.auto_return_home,
+                contextRequestId: job.context_request_id || '',
+            });
+        });
+        if (job.status === 'recording_stopped' && !job.patient_id && !stopOnly) {
+            const selected = await collectConnectorRecordingContext(readPendingConnectorJob());
+            if (selected.patientId) await stopConnectorWorkflow(trigger, framePatientId);
+        }
     }
 
     async function waitForConnectorDocumentNow(job) {
         const waitStartedAt = Date.now();
         while (Date.now() - waitStartedAt <= CONNECTOR_RESULT_TIMEOUT_MS) {
+            assertWedaPatient(job.patient_id);
             const response = await requestJson(
                 'GET',
                 '/connector/document-now/status?job_id=' + encodeURIComponent(job.id)
             );
+            assertWedaPatient(job.patient_id);
             const serverJob = response.job || null;
             if (!serverJob) {
                 await sleep(CONNECTOR_POLL_INTERVAL_MS);
                 continue;
+            }
+            if (serverJob.id !== job.id || !samePatient(serverJob.patient_id, job.patient_id)) {
+                throw new Error('Le document intermédiaire appartient à un autre dossier.');
             }
 
             if (serverJob.status === 'ready' && serverJob.clipboard_copied === true) {
@@ -4641,28 +4948,41 @@
 
         connectorDocumentNowBusy = true;
         try {
-            const settings = await refreshConnectorSettings();
-            if (!settings.enabled) {
+            if (!connectorSettings.enabled) {
                 showBadge('Connecteur WEDA désactivé dans l’application.', true);
                 return;
             }
+            showBadge('Document maintenant · préparation…');
+            let recording = await findConnectorRecording();
+            if (recording && !recording.contextReady) {
+                showBadge('Document maintenant · lecture du dossier WEDA…');
+                recording = await collectConnectorRecordingContext(recording);
+            }
+            const payload = connectorPayloadFromWeda(trigger);
+            assertWedaPatient(recording?.patientId || payload.patient_id);
 
-            try {
-                await sendContext({
-                    source: 'connector_document_now',
-                    skipDelay: true,
-                    silent: true
-                });
-            } catch (error) {
-                logEvent(
-                    'warning',
-                    'connector_document_now_context_error',
-                    'Actualisation du contexte WEDA avant Document maintenant échouée.',
-                    { error: error && error.message ? error.message : String(error) }
-                );
+            if (!recording) {
+                showBadge('Document maintenant · lecture du dossier WEDA…');
+                try {
+                    await sendContext({
+                        source: 'connector_document_now',
+                        patientId: payload.patient_id,
+                        connectorJobId: recording?.jobId || '',
+                        background: true,
+                        skipDelay: true,
+                        silent: true
+                    });
+                } catch (error) {
+                    logEvent(
+                        'warning',
+                        'connector_document_now_context_error',
+                        'Actualisation du contexte WEDA avant Document maintenant échouée.',
+                        { error: error && error.message ? error.message : String(error) }
+                    );
+                }
             }
 
-            const payload = connectorPayloadFromWeda(trigger);
+            assertWedaPatient(payload.patient_id);
             showBadge('Document maintenant : création du snapshot...');
             logEvent(
                 'info',
@@ -4670,9 +4990,12 @@
                 'Déclenchement Document maintenant depuis WEDA.',
                 payload
             );
-            const response = await requestJson('POST', '/connector/document-now', payload);
+            const response = await requestJson('POST', '/connector/document-now', {
+                ...payload, job_id: recording?.jobId || '',
+            });
             const job = response.job || {};
-            if (!job.id || job.status === 'error' || job.status === 'disabled') {
+            if (!job.id || !samePatient(job.patient_id, payload.patient_id)
+                || job.status === 'error' || job.status === 'disabled') {
                 showBadge(job.message || 'Document maintenant : démarrage impossible.', true);
                 return;
             }
@@ -4682,218 +5005,275 @@
         }
     }
 
-    async function waitForConnectorResult(job) {
-        const waitStartedAt = Number(job.waitStartedAt || Date.now());
-        updatePendingConnectorJob({ waitStartedAt, phase: 'waiting_result' });
-        while (Date.now() - waitStartedAt <= CONNECTOR_RESULT_TIMEOUT_MS) {
-            const response = await requestJson('GET', '/connector/status?job_id=' + encodeURIComponent(job.jobId));
-            const serverJob = response.job || null;
-            if (!serverJob) {
-                await sleep(CONNECTOR_POLL_INTERVAL_MS);
-                continue;
-            }
-
-            updatePendingConnectorJob({
-                appStatus: serverJob.status || '',
-                appMessage: serverJob.message || '',
-                requestId: serverJob.request_id || '',
-                patientId: serverJob.patient_id || job.patientId || '',
-                patientIdentity: serverJob.patient_identity || job.patientIdentity || '',
-                autoReturnHome: serverJob.auto_return_home !== undefined ? !!serverJob.auto_return_home : job.autoReturnHome
+    async function collectContextForTransfer(job) {
+        const current = requireConnectorPage(job);
+        if (!transferWorkerId || !current.contextRequestId || current.contextProcessed) return;
+        try {
+            await sendContext({
+                source: 'connector_stop',
+                patientId: current.patientId,
+                connectorJobId: current.jobId,
+                contextRequestId: current.contextRequestId,
+                skipDelay: true,
+                silent: true,
+                guard: () => requireConnectorPage(current),
+                initialClicks: current.contextClicks || 0,
+                onHistoryClick: clicks => updatePendingConnectorJob(current, { contextClicks: clicks }),
             });
-
-            if (serverJob.status === 'result_ready') {
-                const next = updatePendingConnectorJob({
-                    phase: isWedaConsultationPage() ? 'import_result' : 'open_consultation',
-                    message: 'Résultat prêt pour WEDA.',
-                    resultReadyAt: Date.now()
-                });
-                showBadge('Connecteur WEDA : résultat prêt.');
-                logEvent('info', 'connector_result_ready_seen', 'Résultat connecteur prêt côté application.', next);
-                return true;
-            }
-
-            if (serverJob.status === 'error') {
-                updatePendingConnectorJob({
-                    phase: 'error',
-                    message: serverJob.message || 'Erreur génération connecteur.',
-                    error: serverJob.error || serverJob.message || ''
-                });
-                showBadge('Connecteur WEDA : erreur LM Studio. Voir logs.', true);
-                return false;
-            }
-
-            showBadge('Connecteur WEDA : attente LM Studio...');
-            await sleep(CONNECTOR_POLL_INTERVAL_MS);
+        } catch (error) {
+            if (error instanceof ConnectorPageChanged) throw error;
+            logEvent('warning', 'connector_stop_context_error', 'Historique non actualisé dans l’onglet de transfert.', {
+                jobId: job.jobId,
+            });
         }
+        updatePendingConnectorJob(job, { contextProcessed: true });
+    }
 
-        updatePendingConnectorJob({
-            phase: 'error',
-            message: 'Timeout attente résultat LM Studio.',
-            error: 'connector_result_timeout'
-        });
-        showBadge('Connecteur WEDA : délai dépassé en attente du résultat.', true);
+    async function pollConnectorResult(job) {
+        requireConnectorPage(job);
+        const expired = Date.now() - Number(job.waitStartedAt || job.ts) >= CONNECTOR_RESULT_TIMEOUT_MS;
+        let serverJob = null;
+        try {
+            const response = await requestJson('GET', '/connector/status?job_id=' + encodeURIComponent(job.jobId));
+            serverJob = response.job;
+        } catch (error) {
+            if (!expired) return false;
+            throw error;
+        }
+        requireConnectorPage(job);
+        if (serverJob?.status === 'result_ready') {
+            if (serverJob.id !== job.jobId || !serverJob.request_id || !samePatient(serverJob.patient_id, job.patientId)) {
+                throw new Error('Le résultat reçu ne correspond pas à la dictée WEDA.');
+            }
+            updatePendingConnectorJob(job, {
+                phase: isWedaConsultationPage() ? 'import_result' : 'open_consultation',
+                consultationPage: isWedaConsultationPage() ? connectorPageKey() : '',
+                requestId: serverJob.request_id,
+                autoReturnHome: serverJob.auto_return_home ?? job.autoReturnHome,
+            });
+            return true;
+        }
+        if (serverJob?.status === 'error' || serverJob?.status === 'cancelled') {
+            throw new Error(serverJob.message || 'La génération DrFloW a été interrompue.');
+        }
+        if (expired) throw new Error('Délai dépassé en attente du résultat DrFloW.');
         return false;
     }
 
-    async function continueConnectorPendingJob(trigger = 'poll') {
-        if (connectorWorkflowBusy) return;
-        let job = readPendingConnectorJob();
-        if (!job || job.phase === 'recording') return;
-
-        connectorWorkflowBusy = true;
-        try {
-            for (let guard = 0; guard < 6; guard += 1) {
-                job = readPendingConnectorJob();
-                if (!job) return;
-
-                if (job.phase === 'waiting_result') {
-                    const ready = await waitForConnectorResult(job);
-                    if (!ready) return;
-                    continue;
-                }
-
-                if (job.phase === 'opening_consultation') {
+    async function advanceConnectorJob(job) {
+        for (let step = 0; step < 8; step += 1) {
+            job = requireConnectorPage(job);
+            switch (job.phase) {
+                case 'waiting_result':
+                    await collectContextForTransfer(job);
+                    if (!await pollConnectorResult(job)) return;
+                    break;
+                case 'opening_consultation':
                     if (isWedaConsultationPage()) {
-                        updatePendingConnectorJob({ phase: 'import_result', message: 'Consultation WEDA détectée.' });
-                        continue;
+                        updatePendingConnectorJob(job, { phase: 'import_result', consultationPage: connectorPageKey() });
+                        break;
                     }
-                    const requestedAt = Number(job.openRequestedAt || 0);
-                    if (requestedAt && Date.now() - requestedAt < CONNECTOR_CONSULTATION_OPEN_TIMEOUT_MS + 5000) {
-                        return;
+                    if (Date.now() - Number(job.openRequestedAt) >= CONNECTOR_CONSULTATION_OPEN_TIMEOUT_MS) {
+                        updatePendingConnectorJob(job, { phase: 'manual_open_consultation' });
+                        showBadge('Ouverture non confirmée. Ouvre la consultation du dossier pour reprendre.', true);
                     }
-                    updatePendingConnectorJob({ phase: 'open_consultation' });
-                    continue;
-                }
-
-                if (job.phase === 'open_consultation' || job.phase === 'manual_open_consultation') {
+                    return;
+                case 'open_consultation':
                     if (isWedaConsultationPage()) {
-                        updatePendingConnectorJob({ phase: 'import_result', message: 'Consultation WEDA détectée.' });
-                        continue;
-                    }
-                    if (job.phase === 'manual_open_consultation') {
-                        showBadge('Connecteur WEDA : ouvre la consultation, l’import reprendra automatiquement.', true);
-                        return;
+                        updatePendingConnectorJob(job, { phase: 'import_result', consultationPage: connectorPageKey() });
+                        break;
                     }
                     await openConsultationForConnector(job);
                     return;
-                }
-
-                if (job.phase === 'import_result') {
-                    if (!isWedaConsultationPage()) {
-                        updatePendingConnectorJob({ phase: 'open_consultation' });
-                        continue;
-                    }
-
-                    const importResult = await importLatestResult({ source: 'connector_auto', silent: true });
-                    if (importResult.duplicateSkipped && importResult.reason === 'duplicate_import_in_progress') {
-                        return;
-                    }
-                    if (!importResult.inserted) {
-                        updatePendingConnectorJob({
-                            phase: 'manual_import',
-                            message: 'Import automatique non confirmé.',
-                            importReason: importResult.reason || ''
-                        });
-                        showBadge('Connecteur WEDA : import auto non confirmé, résultat copié si nécessaire.', true);
-                        return;
-                    }
-
-                    updatePendingConnectorJob({
-                        phase: 'return_home',
-                        message: 'Résultat inséré, retour accueil.'
-                    });
-                    showBadge('Connecteur WEDA : résultat inséré.');
-                    const shouldReturnHome = job.autoReturnHome !== false;
-                    clearPendingConnectorJob();
-                    if (shouldReturnHome) {
-                        await returnHomeWedaConnector(job);
-                    }
-                    return;
-                }
-
-                if (job.phase === 'manual_import') {
+                case 'manual_open_consultation':
                     if (isWedaConsultationPage()) {
-                        showBadge('Connecteur WEDA : import manuel possible via le bouton du panneau.', true);
+                        updatePendingConnectorJob(job, { phase: 'import_result', consultationPage: connectorPageKey() });
+                        break;
+                    }
+                    if (!job.openRequestedAt && isWedaPatientHomePage()) {
+                        await openConsultationForConnector(job);
                     }
                     return;
+                case 'import_result':
+                case 'inserting_note': {
+                    if (!isWedaConsultationPage()) return;
+                    const request = await fetchConnectorResult(job);
+                    if (!await insertConnectorNote(job, request)) return;
+                    break;
                 }
-
-                if (job.phase === 'error') {
-                    logEvent('warning', 'connector_pending_error', 'Job connecteur en erreur.', {
-                        trigger,
-                        job
+                case 'structured_fields': {
+                    if (!isWedaConsultationPage()) return;
+                    const request = await fetchConnectorResult(job);
+                    const target = await requireInsertedConnectorNote(job, request);
+                    if (!target) return;
+                    const guard = () => requireConnectorPage(job, true);
+                    guard();
+                    addMedicoLegalPhraseToClinicalExamField(target.element, { source: 'connector_auto', silent: true });
+                    const report = createStructuredWedaReportFromText(request.result_text, { source: 'connector_auto' });
+                    const fields = await fillStructuredWedaFieldsFromReport(report, guard);
+                    guard();
+                    logEvent('info', 'structured_weda_fields_done', 'Complétion des champs structurés WEDA terminée.', {
+                        filled: fields.filled.map(item => item.name),
+                        missing: fields.missing.map(item => item.name),
                     });
-                    return;
+                    updatePendingConnectorJob(job, { phase: 'tagging' });
+                    break;
                 }
-
-                return;
+                case 'tagging': {
+                    if (!isWedaConsultationPage()) return;
+                    const request = await fetchConnectorResult(job);
+                    if (!await requireInsertedConnectorNote(job, request)) return;
+                    if (!await resumeConnectorTags(job, extractWedaTagsFromText(request.result_text))) return;
+                    break;
+                }
+                case 'ready_to_save':
+                    if (!isWedaConsultationPage()) return;
+                    await startConnectorSave(job, await fetchConnectorResult(job));
+                    if (readPendingConnectorJob()?.phase === 'saving') break;
+                    return;
+                case 'saving':
+                    await checkConnectorSave(job, await fetchConnectorResult(job));
+                    return;
+                case 'manual_save':
+                    if (!isWedaPatientHomePage()) return;
+                    updatePendingConnectorJob(job, {
+                        phase: 'saving', saveRequestedAt: Date.now(), saveMethod: 'manual',
+                    });
+                    break;
+                case 'save_unconfirmed':
+                    if (isWedaPatientHomePage() && job.saveCheckPage !== contextRefreshResponderId) {
+                        await checkConnectorSave(job, await fetchConnectorResult(job));
+                    }
+                    return;
+                default:
+                    return;
             }
+        }
+    }
+
+    async function withConnectorJobLock(jobId, run) {
+        const lockKey = 'drflow-weda-workflow:' + jobId;
+        if (navigator.locks?.request) {
+            return navigator.locks.request(lockKey, { ifAvailable: true }, async lock => {
+                if (lock) await run();
+            });
+        }
+        const lock = acquireConnectorImportLock(lockKey);
+        if (!lock) return;
+        try { await run(); } finally { releaseConnectorImportLock(lock); }
+    }
+
+    async function continueConnectorPendingJob(trigger = 'poll') {
+        if (connectorWorkflowBusy || !connectorSettings.enabled) return;
+        let job = readPendingConnectorJob();
+        if (!job
+            || ['saved', 'error', 'worker_unavailable', 'manual_review', 'manual_import'].includes(job.phase)) return;
+        if (isConnectorRecording(job)) {
+            if (job.contextReady || Date.now() < Number(job.contextCaptureAt || 0)
+                || contextWorkerId || transferWorkerId
+                || document.visibilityState === 'hidden' || !isPreferredWedaContextTab()
+                || !extractPatDk(location.href)
+                || (!isWedaPatientHomePage() && !isWedaConsultationPage() && !isWedaFsePage())) return;
+            if (job.patientId && !ownsConnectorJob(job)) return;
+            if (!job.patientId) {
+                job = { ...job, tabId: connectorTabId };
+                writePendingConnectorJob(job);
+            }
+            try {
+                await collectConnectorRecordingContext(job);
+            } catch (error) {
+                if (error instanceof ConnectorPageChanged) return;
+                logEvent('warning', 'connector_context_error', 'Collecte du contexte WEDA non confirmée.', { jobId: job.jobId });
+                showBadge('Contexte WEDA à actualiser avant l’envoi.', true);
+            }
+            return;
+        }
+        if (!ownsConnectorJob(job)) return;
+        if (!samePatient(job.patientId, extractPatDk(location.href))
+            || (transferWorkerId && !isWedaPatientHomePage() && !isWedaConsultationPage())) {
+            if (isTransferRunning(job)) {
+                pauseTransferWorker(job, 'manual_review', 'L’onglet de transfert a quitté le dossier WEDA attendu.');
+            }
+            return;
+        }
+
+        connectorWorkflowBusy = true;
+        try {
+            await withConnectorJobLock(job.jobId, async () => {
+                const current = requireConnectorPage(job);
+                if (transferWorkerId && !current.transferWorkerReady) {
+                    updatePendingConnectorJob(job, { transferWorkerReady: true });
+                } else if (!current.tabId) {
+                    updatePendingConnectorJob(job, { tabId: connectorTabId });
+                }
+                await advanceConnectorJob(job);
+            });
         } catch (error) {
-            updatePendingConnectorJob({
-                phase: 'error',
-                message: error && error.message ? error.message : String(error),
-                error: error && error.stack ? String(error.stack).slice(0, 1200) : String(error)
+            if (error instanceof ConnectorPageChanged) return;
+            try {
+                const current = requireConnectorPage(job);
+                const afterInsertion = !!current.consultationPage;
+                updatePendingConnectorJob(job, { phase: afterInsertion ? 'manual_review' : 'error' });
+                if (afterInsertion) {
+                    await reportConnectorImport(job, current.phase === 'saving' ? 'save_unconfirmed' : 'insert_unconfirmed');
+                }
+                showBadge(error.message || 'Transfert WEDA à vérifier.', true);
+            } catch (_) {}
+            logEvent('error', 'connector_resume_error', 'Transfert WEDA interrompu.', {
+                trigger, jobId: job.jobId, error: String(error.message || error),
             });
-            logEvent('error', 'connector_resume_error', 'Erreur automate connecteur WEDA.', {
-                trigger,
-                error: error && error.message ? error.message : String(error),
-                stack: error && error.stack ? String(error.stack).slice(0, 1200) : ''
-            });
-            showBadge('Connecteur WEDA : erreur automate. Voir logs.', true);
         } finally {
             connectorWorkflowBusy = false;
         }
     }
 
-    function installConnectorShortcutHandler() {
-        if (connectorShortcutInstalled) return;
-        connectorShortcutInstalled = true;
+    function handleConnectorShortcut(event) {
+        if (event.ctrlKey || event.altKey || event.metaKey) return;
+        const isStart = eventMatchesConnectorKey(event, connectorSettings.start_key);
+        const isStop = eventMatchesConnectorKey(event, connectorSettings.stop_key);
+        const isDocumentNow = eventMatchesConnectorKey(event, connectorSettings.document_now_key);
+        if (!isStart && !isStop && !isDocumentNow) return;
+        if (!connectorSettings.enabled && !(isStop && isConnectorRecording(readPendingConnectorJob()))) return;
 
-        document.addEventListener('keydown', event => {
-            if (!connectorSettings || !connectorSettings.enabled) return;
-            if (event.ctrlKey || event.altKey || event.metaKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat || (isStart && (connectorStartCommand || connectorStopCommand))
+            || (isStop && connectorStopCommand)) return;
 
-            const isStart = eventMatchesConnectorKey(event, connectorSettings.start_key);
-            const isStop = eventMatchesConnectorKey(event, connectorSettings.stop_key);
-            const isDocumentNow = eventMatchesConnectorKey(event, connectorSettings.document_now_key);
-            if (!isStart && !isStop && !isDocumentNow) return;
+        const framePatientId = event.currentTarget !== document && event.currentTarget?.URL
+            ? extractPatDk(event.currentTarget.URL) : '';
+        if (framePatientId && !samePatient(framePatientId, extractPatDk(location.href)) && !isStop) {
+            showBadge('Vérifie que le dossier WEDA et le champ actif concernent le même patient.', true);
+            return;
+        }
+        const action = isStart ? 'start' : (isStop ? 'stop' : 'document_now');
+        const shortcutKey = isStart
+            ? connectorSettings.start_key
+            : (isStop ? connectorSettings.stop_key : connectorSettings.document_now_key);
+        const trigger = `shortcut:${action}:${shortcutKey}`;
+        logEvent('info', 'connector_shortcut', 'Raccourci connecteur WEDA détecté.', { action, trigger });
 
-            const now = Date.now();
-            if (now - connectorLastShortcutAt < CONNECTOR_SHORTCUT_COOLDOWN_MS) {
-                event.preventDefault();
-                event.stopPropagation();
-                return;
-            }
-            connectorLastShortcutAt = now;
-
-            event.preventDefault();
-            event.stopPropagation();
-            const action = isStart ? 'start' : (isStop ? 'stop' : 'document_now');
-            const shortcutKey = isStart
-                ? connectorSettings.start_key
-                : (isStop ? connectorSettings.stop_key : connectorSettings.document_now_key);
-            const trigger = `shortcut:${action}:${shortcutKey}`;
-            logEvent('info', 'connector_shortcut', 'Raccourci connecteur WEDA détecté.', {
-                action,
-                trigger
-            });
-
-            Promise.resolve()
-                .then(() => {
-                    if (isStart) return startConnectorWorkflow(trigger);
-                    if (isStop) return stopConnectorWorkflow(trigger);
-                    return triggerConnectorDocumentNowWorkflow(trigger);
-                })
-                .catch(error => {
-                    logEvent('error', 'connector_shortcut_error', 'Erreur raccourci connecteur.', {
-                        action,
-                        error: error && error.message ? error.message : String(error),
-                        stack: error && error.stack ? String(error.stack).slice(0, 1200) : ''
-                    });
-                    showBadge('Connecteur WEDA : erreur raccourci. Voir logs.', true);
+        const command = Promise.resolve(connectorStartCommand)
+            .then(() => {
+                if (isStart) return startConnectorWorkflow(trigger);
+                if (isStop) return stopConnectorWorkflow(trigger, framePatientId);
+                return triggerConnectorDocumentNowWorkflow(trigger);
+            })
+            .catch(error => {
+                if (error instanceof ConnectorPageChanged) return;
+                logEvent('error', 'connector_shortcut_error', 'Erreur raccourci connecteur.', {
+                    action,
+                    error: error && error.message ? error.message : String(error),
+                    stack: error && error.stack ? String(error.stack).slice(0, 1200) : ''
                 });
-        }, true);
+                showBadge(error.message || 'Connecteur WEDA : erreur raccourci.', true);
+            })
+            .finally(() => {
+                if (isStart) connectorStartCommand = null;
+                if (isStop) connectorStopCommand = null;
+            });
+        if (isStart) connectorStartCommand = command;
+        if (isStop) connectorStopCommand = command;
     }
 
     function flyDictationPayload(trigger) {
@@ -5095,6 +5475,33 @@
         return button;
     }
 
+    async function diagnoseWeda() {
+        let appAvailable = false;
+        try {
+            await requestJson('GET', '/health');
+            appAvailable = true;
+        } catch (_) {}
+        const result = (label, available) => label + ' — ' + (available ? 'détecté' : 'introuvable');
+        const lines = [
+            'Diagnostic WEDA • DrFloW ' + SCRIPT_VERSION,
+            result('Application locale', appAvailable),
+            result('Dossier patient', !!extractPatDk(location.href)),
+        ];
+        if (isWedaPatientHomePage()) {
+            lines.push(result('Commande de nouvelle consultation', !!findWedaNewConsultationAction().action));
+            lines.push(getWedaSuiteButton() ? 'Historique — bouton Suite WEDA détecté' : 'Historique — bouton Suite WEDA absent');
+        } else if (isWedaConsultationPage()) {
+            lines.push(result('Champ Interrogatoire', !!getEditableTarget({ requireInterrogatoire: true }).element));
+            lines.push(result('Bouton de sauvegarde', !!getWedaElementBySelector(SELECTOR_WEDA_AUTOSAVE)));
+            lines.push(result('Commande des étiquettes', !!findWedaTagPanelButton()));
+        } else if (isWedaFsePage()) {
+            lines.push('Feuille de soins — historique disponible en arrière-plan.');
+        } else {
+            lines.push('Ouvre un dossier WEDA pour vérifier ses commandes.');
+        }
+        showBadge(lines.join('\n'), !appAvailable);
+    }
+
     function injectPanel() {
         if (document.getElementById(PANEL_ID)) return;
 
@@ -5131,7 +5538,7 @@
         header.style.userSelect = 'none';
 
         const title = document.createElement('div');
-        title.textContent = 'DrFloW';
+        title.textContent = transferWorkerId ? 'DrFloW · Transfert' : 'DrFloW';
         title.style.flex = '1';
         title.style.font = '700 12px Arial, sans-serif';
         title.style.color = '#0f172a';
@@ -5164,8 +5571,10 @@
         const contextButton = makeButton('Envoyer contexte', sendContext);
         const importButton = makeButton('Importer résultat', importLatestResult);
         const logsButton = makeButton('Copier logs', copyDebugLogs);
-        body.appendChild(contextButton);
+        const diagnosticButton = makeButton('Diagnostic WEDA', diagnoseWeda);
+        if (!transferWorkerId) body.appendChild(contextButton);
         body.appendChild(importButton);
+        body.appendChild(diagnosticButton);
         body.appendChild(logsButton);
 
         panel.appendChild(header);
@@ -5213,6 +5622,31 @@
         return button;
     }
 
+    if (contextWorkerId) {
+        runContextWorker(contextWorkerId).catch(() => window.close());
+        return;
+    }
+
+    if (transferWorkerId) {
+        document.title = 'DrFloW · Transfert WEDA';
+        const pending = readPendingConnectorJob();
+        connectorSettings.enabled = !!pending && ownsConnectorJob(pending);
+        injectPanel();
+        const resume = () => continueConnectorPendingJob('transfer_ready');
+        document.addEventListener('load', resume, true);
+        if (typeof MutationObserver === 'function') {
+            const observer = new MutationObserver(() => {
+                if (!connectorWorkflowBusy) resume();
+            });
+            observer.observe(document.documentElement, { childList: true, subtree: true });
+        }
+        continueConnectorPendingJob('transfer_load');
+        refreshConnectorSettings();
+        setInterval(refreshConnectorSettings, CONNECTOR_SETTINGS_REFRESH_MS);
+        setInterval(() => continueConnectorPendingJob('transfer_poll'), CONNECTOR_TRANSFER_POLL_INTERVAL_MS);
+        return;
+    }
+
     installEditableTracker();
     setInterval(installEditableTracker, 2500);
     setInterval(() => {
@@ -5222,15 +5656,22 @@
     }, 2000);
 
     logEvent('info', 'script_loaded', 'Pont Tampermonkey WEDA chargé.', {
+        version: SCRIPT_VERSION,
         patient_id: extractPatDk(location.href)
     });
     injectPanel();
-    installConnectorShortcutHandler();
     installFlyDictationShortcutHandler();
     refreshConnectorSettings();
     setInterval(refreshConnectorSettings, CONNECTOR_SETTINGS_REFRESH_MS);
     pollWedaContextRefreshRequest();
     setInterval(pollWedaContextRefreshRequest, CONTEXT_REFRESH_POLL_MS);
+    window.addEventListener('storage', event => {
+        if (event.key === CONNECTOR_PENDING_JOB_KEY) {
+            syncConnectorRecordingIndicator(readPendingConnectorJob());
+            observeTransferProgress();
+        }
+    });
+    observeTransferProgress();
     setTimeout(() => continueConnectorPendingJob('load'), 600);
     setInterval(() => continueConnectorPendingJob('poll'), CONNECTOR_POLL_INTERVAL_MS);
 })();

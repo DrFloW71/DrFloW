@@ -4,7 +4,27 @@ import threading
 import time
 import wave
 import queue
+from contextlib import closing
 from pathlib import Path
+
+
+FIRST_AUDIO_FRAME_TIMEOUT_SECONDS = 0.75
+
+
+def _start_stream_with_audio(stream, first_frame: threading.Event, timeout: float) -> None:
+    try:
+        stream.start()
+        if not first_frame.wait(timeout):
+            raise RuntimeError(
+                "Le microphone ne fournit aucune donnée audio. "
+                "Vérifiez sa connexion et sélectionnez le bon périphérique dans le menu Micro de DrFloW."
+            )
+    except Exception:
+        try:
+            stream.close()
+        except Exception:
+            pass
+        raise
 
 
 class AudioRecorder:
@@ -81,7 +101,7 @@ class AudioRecorder:
 
 
 class PushToTalkRecorder:
-    FIRST_FRAME_TIMEOUT_SECONDS = 0.75
+    FIRST_FRAME_TIMEOUT_SECONDS = FIRST_AUDIO_FRAME_TIMEOUT_SECONDS
 
     def __init__(self, *, sample_rate: int = 16000, channels: int = 1, device=None):
         self.sample_rate = sample_rate
@@ -113,32 +133,18 @@ class PushToTalkRecorder:
                 self._frames.append(indata.copy())
             self._first_frame.set()
 
-        self._stream = sd.InputStream(
+        stream = sd.InputStream(
             samplerate=self.sample_rate,
             channels=self.channels,
             dtype="float32",
             device=self.device,
             callback=on_audio,
         )
-        self._started_at = time.perf_counter()
-        try:
-            self._stream.start()
-            # PortAudio peut ouvrir un périphérique Windows devenu indisponible
-            # sans erreur, mais ne jamais appeler le callback audio.
-            if not self._first_frame.wait(self.FIRST_FRAME_TIMEOUT_SECONDS):
-                raise RuntimeError(
-                    "Le microphone ne fournit aucune donnée audio. "
-                    "Vérifiez sa connexion et sélectionnez le bon périphérique dans le menu Micro de DrFloW."
-                )
-        except Exception:
-            stream = self._stream
-            self._stream = None
-            self._started_at = 0.0
-            try:
-                stream.close()
-            except Exception:
-                pass
-            raise
+        self._started_at = 0.0
+        started_at = time.perf_counter()
+        _start_stream_with_audio(stream, self._first_frame, self.FIRST_FRAME_TIMEOUT_SECONDS)
+        self._started_at = started_at
+        self._stream = stream
 
     def stop(self):
         stream = self._stream
@@ -178,24 +184,27 @@ class StreamingAudioRecorder:
         self.block_seconds = max(0.05, float(block_seconds))
         self._queue: queue.Queue = queue.Queue()
         self._stream = None
+        self._started_at = 0.0
 
-    def start(self) -> None:
+    def start(self) -> float:
         try:
             import sounddevice as sd
         except ImportError as exc:
             raise RuntimeError("sounddevice n’est pas installé. Lance `pip install -r requirements.txt`.") from exc
 
         if self._stream is not None:
-            return
+            return self._started_at
         self._queue = queue.Queue()
+        first_frame = threading.Event()
 
         def on_audio(indata, _frames, _time_info, status):
             if status:
                 self._queue.put(("status", str(status)))
             if indata is not None and len(indata):
                 self._queue.put(("audio", indata.copy()))
+                first_frame.set()
 
-        self._stream = sd.InputStream(
+        stream = sd.InputStream(
             samplerate=self.sample_rate,
             channels=self.channels,
             dtype="float32",
@@ -203,7 +212,12 @@ class StreamingAudioRecorder:
             blocksize=max(1, int(self.sample_rate * self.block_seconds)),
             callback=on_audio,
         )
-        self._stream.start()
+        started_at = time.monotonic()
+        timeout = max(FIRST_AUDIO_FRAME_TIMEOUT_SECONDS, 2 * self.block_seconds)
+        _start_stream_with_audio(stream, first_frame, timeout)
+        self._started_at = started_at
+        self._stream = stream
+        return started_at
 
     def read(self, timeout: float = 0.5):
         try:
@@ -244,34 +258,52 @@ def normalize_input_device(device):
         return device
 
 
-def list_input_devices() -> list[tuple[str, str]]:
+def _input_delivers_audio(sd, *, device: int, sample_rate: int) -> bool:
+    first_frame = threading.Event()
+
+    def on_audio(indata, _frames, _time_info, _status):
+        if indata is not None and len(indata):
+            first_frame.set()
+
+    try:
+        with closing(sd.InputStream(
+            device=device,
+            samplerate=sample_rate,
+            channels=1,
+            dtype="float32",
+            callback=on_audio,
+        )) as stream:
+            stream.start()
+            return first_frame.wait(FIRST_AUDIO_FRAME_TIMEOUT_SECONDS)
+    except Exception:
+        return False
+
+
+def list_input_devices(*, sample_rate: int = 16000) -> list[tuple[str, str]]:
     try:
         import sounddevice as sd
-    except Exception:
-        return [("Micro par défaut", "")]
 
-    options: list[tuple[str, str]] = [("Micro par défaut", "")]
+        devices = sd.query_devices()
+        sample_rate = int(sample_rate)
+    except Exception:
+        return []
+
     try:
-        default_input = sd.default.device[0] if sd.default.device else None
+        default_input = sd.default.device[0]
     except Exception:
         default_input = None
 
-    try:
-        devices = sd.query_devices()
-    except Exception:
-        return options
-
+    options: list[tuple[str, str]] = []
     for index, device in enumerate(devices):
-        try:
-            input_channels = int(device.get("max_input_channels") or 0)
-        except Exception:
-            input_channels = 0
-        if input_channels <= 0:
+        if device["max_input_channels"] <= 0:
+            continue
+        if not _input_delivers_audio(sd, device=index, sample_rate=sample_rate):
             continue
 
         name = str(device.get("name") or f"Micro {index}")
         default_suffix = " (défaut)" if index == default_input else ""
-        label = f"{index} - {name}{default_suffix}"
-        options.append((label, str(index)))
+        options.append((f"{index} - {name}{default_suffix}", str(index)))
+        if index == default_input:
+            options.insert(0, ("Micro par défaut", ""))
 
     return options

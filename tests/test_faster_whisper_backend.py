@@ -197,6 +197,41 @@ class FasterWhisperBackendLanguageTests(unittest.TestCase):
             self.assertFalse(result["raw"]["hotwords_supported"])
             self.assertTrue(any("ne prend pas en charge" in warning for warning in result["warnings"]))
 
+    def test_older_backend_uses_only_personal_spellings_in_fallback_prompt(self):
+        model = FakeWhisperModelWithoutHotwords(language="fr")
+        backend = FasterWhisperBackend(FakeWhisperModelManager(model))
+        backend._run_transcribe(model, "<memory>", {
+            "initial_prompt": "Dictée française.",
+            "hotwords": "Orphélys, atelier, lexique de consultation",
+            "hotword_terms": ("Orphélys, atelier", "lexique de consultation"),
+            "glossary_count": 1,
+        }, vad_filter=False)
+        self.assertEqual(model.calls[-1]["initial_prompt"], "Dictée française. Orphélys, atelier")
+        self.assertNotIn("hotwords", model.calls[-1])
+
+    def test_model_budget_never_splits_a_glossary_name_at_its_comma(self):
+        model = SimpleNamespace(hf_tokenizer=FakeTokenizer(), max_length=8)
+        _prompt, words, details = fit_whisper_context_bias(
+            model, "Dictée", ("Un nom", "Marque, atelier"), max_combined_tokens=200,
+        )
+        self.assertEqual(words, "Un nom")
+        self.assertTrue(details["trimmed"])
+
+    def test_large_glossary_leaves_room_for_requested_output(self):
+        model = FakeWhisperModel(language="fr")
+        model.hf_tokenizer = FakeTokenizer()
+        model.max_length = 448
+        backend = FasterWhisperBackend(FakeWhisperModelManager(model))
+        backend._run_transcribe(model, "<memory>", {
+            "initial_prompt": "Dictée française.",
+            "hotwords": ", ".join(f"Graphie{i}" for i in range(250)),
+            "max_new_tokens": 256,
+        }, vad_filter=False)
+        options = model.calls[0]
+        self.assertTrue(options["hotwords"].startswith("Graphie0, "))
+        self.assertLess(len(options["initial_prompt"].split()) + len(options["hotwords"].split()) + 256, 448)
+        self.assertEqual(options["max_new_tokens"], 256)
+
 
 class FakeSegment:
     start = 0.0

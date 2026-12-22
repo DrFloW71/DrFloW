@@ -7,6 +7,29 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from patient_safety import normalize_patient_id, patient_ids_match
+
+
+def validate_connector_context(job: dict | None, payload: dict) -> None:
+    connector_job_id = str(payload.get("connector_job_id") or "")
+    request_id = str(payload.get("connector_context_request_id") or "")
+    active = bool(job and job.get("status") in {
+        "starting", "recording", "recording_stopped", "stopping",
+        "waiting_transcription_flush", "waiting_context", "generating",
+    })
+    patient_id = normalize_patient_id(payload.get("patient_id"))
+    bound_patient_id = normalize_patient_id(job.get("patient_id")) if active else ""
+    wrong_patient = bool(bound_patient_id and not patient_ids_match(bound_patient_id, patient_id))
+    wrong_job = bool(connector_job_id and (not active or job["id"] != connector_job_id))
+    wrong_request = bool(request_id and (
+        not connector_job_id or not active or job.get("context_request_id") != request_id
+    ))
+    missing_binding_context = active and not bound_patient_id and (
+        connector_job_id != job["id"] or not patient_id or not str(payload.get("visible_text") or "").strip()
+    )
+    if wrong_patient or wrong_job or wrong_request or missing_binding_context:
+        raise ValueError("La collecte ne correspond plus au dossier de la dictée WEDA.")
+
 
 def utc_now_iso() -> str:
     return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
@@ -44,7 +67,9 @@ class WedaContextManager:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._changed = threading.Condition(self._lock)
         self._latest = self._load()
+        self._connector_context: WedaContext | None = None
 
     def update_context(self, payload: dict[str, Any]) -> WedaContext:
         context = WedaContext(
@@ -59,18 +84,32 @@ class WedaContextManager:
             visible_text=str(payload.get("visible_text") or payload.get("visibleText") or ""),
             raw=dict(payload),
         )
-        with self._lock:
+        with self._changed:
             self._latest = context
             self._save(context)
+            if payload.get("connector_context_request_id"):
+                self._connector_context = context
+            self._changed.notify_all()
         return context
 
     def get_latest(self) -> WedaContext | None:
         with self._lock:
             return self._latest
 
+    def wait_for_connector_context(self, request_id: str, *, timeout: float) -> WedaContext | None:
+        def matches_request() -> bool:
+            return bool(
+                self._connector_context
+                and self._connector_context.raw.get("connector_context_request_id") == request_id
+            )
+
+        with self._changed:
+            return self._connector_context if self._changed.wait_for(matches_request, timeout=timeout) else None
+
     def clear(self) -> None:
         with self._lock:
             self._latest = None
+            self._connector_context = None
             try:
                 self.path.unlink(missing_ok=True)
             except Exception:

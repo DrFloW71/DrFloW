@@ -6,7 +6,56 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from audio_recorder import PushToTalkRecorder
+from audio_recorder import PushToTalkRecorder, StreamingAudioRecorder, list_input_devices
+
+
+class InputDeviceListTests(unittest.TestCase):
+    def test_list_keeps_silent_input_and_excludes_devices_that_cannot_deliver_audio(self):
+        devices = [
+            {"name": "Sortie", "max_input_channels": 0},
+            {"name": "Sans trames", "max_input_channels": 1},
+            {"name": "Occupé", "max_input_channels": 1},
+            {"name": "Disponible", "max_input_channels": 2},
+        ]
+        streams = {}
+
+        def open_stream(**options):
+            stream = Mock()
+            index = options["device"]
+            streams[index] = stream
+            if index == 2:
+                stream.start.side_effect = RuntimeError("device busy")
+            elif index == 3:
+                audio = np.zeros((160, 1), dtype="float32")
+                stream.start.side_effect = lambda: options["callback"](audio, len(audio), None, None)
+            return stream
+
+        sd = types.SimpleNamespace(
+            query_devices=lambda: devices,
+            default=types.SimpleNamespace(device=(1, -1)),
+            InputStream=Mock(side_effect=open_stream),
+        )
+        with patch.dict("sys.modules", {"sounddevice": sd}), patch(
+            "audio_recorder.FIRST_AUDIO_FRAME_TIMEOUT_SECONDS", 0
+        ):
+            self.assertEqual(list_input_devices(sample_rate=48000), [("3 - Disponible", "3")])
+            self.assertEqual(set(streams), {1, 2, 3})
+            for stream in streams.values():
+                stream.close.assert_called_once_with()
+            for call in sd.InputStream.call_args_list:
+                self.assertEqual(call.kwargs["samplerate"], 48000)
+                self.assertEqual(call.kwargs["channels"], 1)
+
+            sd.default.device = (3, -1)
+            self.assertEqual(
+                list_input_devices(),
+                [("Micro par défaut", ""), ("3 - Disponible (défaut)", "3")],
+            )
+
+    def test_no_default_placeholder_when_device_enumeration_fails(self):
+        sd = types.SimpleNamespace(query_devices=Mock(side_effect=RuntimeError("no devices")))
+        with patch.dict("sys.modules", {"sounddevice": sd}):
+            self.assertEqual(list_input_devices(), [])
 
 
 class PushToTalkRecorderTests(unittest.TestCase):
@@ -74,6 +123,32 @@ class PushToTalkRecorderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "aucune donnée audio"):
                 recorder.start()
         stream.close.assert_called_once_with()
+
+
+class StreamingAudioRecorderTests(unittest.TestCase):
+    def test_missing_first_frame_closes_stream_and_a_new_attempt_keeps_initial_samples(self):
+        recorder = StreamingAudioRecorder(device="2", block_seconds=0.05)
+        silent_stream = Mock()
+        healthy_stream = Mock()
+        audio = np.zeros((800, 1), dtype="float32")
+
+        def healthy_input(**options):
+            healthy_stream.start.side_effect = lambda: options["callback"](audio, len(audio), None, None)
+            return healthy_stream
+
+        input_stream = Mock(return_value=silent_stream)
+        sd = types.SimpleNamespace(InputStream=input_stream)
+        with patch.dict("sys.modules", {"sounddevice": sd}), patch("audio_recorder.FIRST_AUDIO_FRAME_TIMEOUT_SECONDS", 0):
+            with self.assertRaisesRegex(RuntimeError, "aucune donnée audio"):
+                recorder.start()
+            silent_stream.close.assert_called_once_with()
+
+            input_stream.side_effect = healthy_input
+            self.assertGreater(recorder.start(), 0)
+            np.testing.assert_array_equal(recorder.read(), audio)
+            recorder.stop()
+        healthy_stream.close.assert_called_once_with()
+        self.assertEqual(input_stream.call_args.kwargs["device"], 2)
 
 
 if __name__ == "__main__":

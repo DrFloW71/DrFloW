@@ -66,11 +66,14 @@ class PatientLockModeTests(unittest.TestCase):
                 app = SimpleNamespace(
                     session=None,
                     dictation_run_id=0,
+                    microphone_unavailable_reason=Mock(return_value=""),
+                    reset_session_fields=Mock(),
                     set_patient_lock_mode=Mock(),
                     transcriber=object(),
-                    get_stt_settings=Mock(return_value={}),
+                    get_dictation_capture_settings=Mock(return_value={"input_device": "2"}),
                     root=SimpleNamespace(after=Mock()),
                     transcription_status_var=Mock(),
+                    on_dictation_recording_started=Mock(),
                     on_segment_started=Mock(),
                     on_transcription_result=Mock(),
                     on_session_error=Mock(),
@@ -79,6 +82,7 @@ class PatientLockModeTests(unittest.TestCase):
                     micro_status_var=Mock(),
                     log_debug=Mock(),
                 )
+                app.reset_session_fields.side_effect = session.start.assert_called_once_with
 
                 AssistantApp.start_dictation(
                     app,
@@ -91,6 +95,8 @@ class PatientLockModeTests(unittest.TestCase):
                     source="connector_weda" if expected_lock else "local_recording",
                 )
                 session.start.assert_called_once_with()
+                self.assertEqual(session_class.call_args.kwargs["settings_provider"](), {"input_device": "2"})
+                app.set_recording_indicator.assert_not_called()
 
 
 if __name__ == "__main__":

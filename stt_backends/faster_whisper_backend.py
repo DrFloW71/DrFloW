@@ -29,6 +29,8 @@ FORCED_FRENCH_WARNING = (
 )
 MAX_COMBINED_CONTEXT_BIAS_TOKENS = 240
 MAX_INITIAL_PROMPT_BIAS_TOKENS = 160
+# Leave room for the French transcription control tokens and leading spaces.
+WHISPER_PROMPT_OVERHEAD = 6
 
 
 class FasterWhisperBackend(STTBackend):
@@ -139,10 +141,10 @@ class FasterWhisperBackend(STTBackend):
             warnings.append(
                 "Prompt Whisper et hotwords ajustés automatiquement à la fenêtre de contexte du modèle."
             )
-        if not hotwords_supported and settings_map.get("hotwords"):
+        if not hotwords_supported:
             warnings.append(
-                "Cette version de faster-whisper ne prend pas en charge le paramètre hotwords ; "
-                "transcription poursuivie avec le prompt dynamique."
+                "Cette version de faster-whisper ne prend pas en charge le paramètre hotwords. "
+                "La transcription se poursuit avec le prompt initial."
             )
 
         if not text and vad_filter_enabled and audio_has_probable_signal(audio_stats, settings_map):
@@ -220,11 +222,17 @@ class FasterWhisperBackend(STTBackend):
             or settings_map.get("stt_context_bias")
             or FORCED_FRENCH_INITIAL_PROMPT
         )
-        hotwords = str(settings_map.get("hotwords") or "").strip()
+        terms = settings_map.get("hotword_terms")
+        if terms is None:
+            terms = str(settings_map.get("hotwords") or "").split(",")
+        max_new_tokens = int(settings_map.get("max_new_tokens") or 0)
+        model_limit = getattr(model, "max_length", 448)
+        context_budget = min(MAX_COMBINED_CONTEXT_BIAS_TOKENS, model_limit - max_new_tokens - WHISPER_PROMPT_OVERHEAD)
         initial_prompt, hotwords, context_bias_diagnostics = fit_whisper_context_bias(
             model,
             initial_prompt,
-            hotwords,
+            terms,
+            max_combined_tokens=context_budget,
         )
         vad_parameters = dict(settings_map.get("vad_parameters") or {})
         vad_parameters.setdefault("min_silence_duration_ms", int(settings_map.get("min_silence_duration_ms") or 700))
@@ -244,10 +252,8 @@ class FasterWhisperBackend(STTBackend):
         }
         if settings_map.get("best_of") is not None:
             transcribe_kwargs["best_of"] = int(settings_map.get("best_of") or 1)
-        if settings_map.get("max_new_tokens") is not None:
-            max_new_tokens = int(settings_map.get("max_new_tokens") or 0)
-            if max_new_tokens > 0:
-                transcribe_kwargs["max_new_tokens"] = max_new_tokens
+        if max_new_tokens > 0:
+            transcribe_kwargs["max_new_tokens"] = max_new_tokens
         if vad_filter:
             transcribe_kwargs["vad_parameters"] = vad_parameters
         if hotwords:
@@ -262,6 +268,21 @@ class FasterWhisperBackend(STTBackend):
                 raise
             transcribe_kwargs.pop("hotwords", None)
             hotwords_supported = False
+            glossary_count = int(settings_map.get("glossary_count") or 0)
+            if glossary_count:
+                # Older versions take hints only as previous text, capped at half the window.
+                base, words, fit = fit_whisper_context_bias(
+                    model, initial_prompt, terms[:glossary_count],
+                    max_combined_tokens=min(context_budget, model_limit // 2 - 2),
+                )
+                fallback_prompt = " ".join(part for part in (base, words) if part)
+                transcribe_kwargs["initial_prompt"] = fallback_prompt
+                context_bias_diagnostics = {
+                    "initial_prompt_characters": len(fallback_prompt),
+                    "initial_prompt_tokens": fit["initial_prompt_tokens"] + fit["hotwords_tokens"],
+                    "hotwords_tokens": 0,
+                    "trimmed": context_bias_diagnostics["trimmed"] or fit["trimmed"],
+                }
             segments, info = model.transcribe(source, **transcribe_kwargs)
         detected_language = str(getattr(info, "language", "") or "").strip()
         segment_list = list(segments)
@@ -312,7 +333,7 @@ def is_french_language_code(value: str) -> bool:
 def fit_whisper_context_bias(
     model,
     initial_prompt: str,
-    hotwords: str,
+    hotwords: str | list[str] | tuple[str, ...],
     *,
     max_combined_tokens: int = MAX_COMBINED_CONTEXT_BIAS_TOKENS,
     max_initial_prompt_tokens: int = MAX_INITIAL_PROMPT_BIAS_TOKENS,
@@ -320,17 +341,21 @@ def fit_whisper_context_bias(
     """Keep prompt + hotwords below Faster-Whisper's shared 448-position limit."""
 
     prompt = str(initial_prompt or "").strip()
-    words = str(hotwords or "").strip()
+    items = hotwords.split(",") if isinstance(hotwords, str) else hotwords or ()
+    terms = [item.strip() for item in items if item.strip()]
+    words = ", ".join(terms)
     tokenizer = getattr(model, "hf_tokenizer", None)
     encode = getattr(tokenizer, "encode", None)
     decode = getattr(tokenizer, "decode", None)
+    prompt_budget = min(max(0, int(max_initial_prompt_tokens)), max(0, int(max_combined_tokens)))
+    hotword_limit = getattr(model, "max_length", 448) // 2 - 1
     if not callable(encode) or not callable(decode):
         # Conservative character fallback for fake/older model wrappers.
-        prompt_limit = max(0, int(max_initial_prompt_tokens) * 3)
+        prompt_limit = prompt_budget * 3
         total_limit = max(0, int(max_combined_tokens) * 3)
         fitted_prompt = prompt[:prompt_limit].rsplit(" ", 1)[0] if len(prompt) > prompt_limit else prompt
-        remaining = max(0, total_limit - len(fitted_prompt))
-        fitted_hotwords = _fit_hotword_characters(words, remaining)
+        remaining = min(hotword_limit * 3, max(0, total_limit - len(fitted_prompt)))
+        fitted_hotwords = _fit_hotword_characters(terms, remaining)
         return fitted_prompt, fitted_hotwords, {
             "initial_prompt_characters": len(fitted_prompt),
             "initial_prompt_tokens": 0,
@@ -347,16 +372,13 @@ def fit_whisper_context_bias(
         return list(ids)
 
     prompt_ids = token_ids(prompt)
-    prompt_budget = min(max(0, int(max_initial_prompt_tokens)), max(0, int(max_combined_tokens)))
     fitted_prompt_ids = prompt_ids[:prompt_budget]
     fitted_prompt = str(decode(fitted_prompt_ids, skip_special_tokens=True)).strip() if fitted_prompt_ids else ""
-    remaining_tokens = max(0, int(max_combined_tokens) - len(fitted_prompt_ids))
+    remaining_tokens = min(hotword_limit, max(0, int(max_combined_tokens) - len(fitted_prompt_ids)))
 
     accepted_terms: list[str] = []
     hotword_ids: list[int] = []
-    for term in (item.strip() for item in words.split(",")):
-        if not term:
-            continue
+    for term in terms:
         candidate = ", ".join([*accepted_terms, term])
         candidate_ids = token_ids(" " + candidate)
         if len(candidate_ids) > remaining_tokens:
@@ -372,11 +394,9 @@ def fit_whisper_context_bias(
     }
 
 
-def _fit_hotword_characters(hotwords: str, maximum: int) -> str:
+def _fit_hotword_characters(terms: list[str], maximum: int) -> str:
     accepted: list[str] = []
-    for term in (item.strip() for item in str(hotwords or "").split(",")):
-        if not term:
-            continue
+    for term in terms:
         candidate = ", ".join([*accepted, term])
         if len(candidate) > max(0, int(maximum)):
             break

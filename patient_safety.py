@@ -48,6 +48,14 @@ def evaluate_patient_context(
             "Récupère le contexte du patient avant d’utiliser WEDA.",
         )
 
+    raw = getattr(context, "raw", None) or {}
+    if raw.get("context_source") == "connector_start_binding":
+        return PatientSafetyState(
+            PATIENT_SAFETY_BLOCKED,
+            "En attente du contexte WEDA",
+            "Le patient sera rattaché à la dictée lors de la collecte du contexte.",
+        )
+
     patient_id = normalize_patient_id(getattr(context, "patient_id", ""))
     identity = str(
         getattr(context, "patient_identity", "")

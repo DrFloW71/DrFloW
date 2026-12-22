@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from medical_transcription import (
     DEFAULT_MEDICAL_WHISPER_PROMPT,
@@ -8,6 +11,8 @@ from medical_transcription import (
     build_hotword_bundle,
     clean_weda_medical_context,
     extract_weda_hotwords,
+    load_dictation_glossary,
+    save_dictation_glossary,
 )
 
 
@@ -64,6 +69,44 @@ class HotwordTests(unittest.TestCase):
         bundle = build_hotword_bundle(["créatininémie"], "")
         self.assertEqual(bundle.weda, ())
         self.assertEqual(bundle.final, ("créatininémie",))
+
+    def test_glossary_spellings_have_priority_and_are_kept_whole(self):
+        bundle = build_hotword_bundle(
+            ["eclat", "terme médical"], "Examen: radio", ["ÉCLAT"],
+            glossary=["Saint-Exemple", "Éclat", "eclat", "A" * 61],
+            max_hotwords=3,
+        )
+        self.assertEqual(bundle.glossary, ("Saint-Exemple", "Éclat"))
+        self.assertEqual(bundle.final, ("Saint-Exemple", "Éclat", "terme médical"))
+        limited = build_hotword_bundle([], glossary=bundle.glossary, max_characters=len("Saint-Exemple"))
+        self.assertEqual(limited.glossary, ("Saint-Exemple",))
+        self.assertEqual(limited.whisper_options()["glossary_count"], 1)
+
+
+class DictationGlossaryStorageTests(unittest.TestCase):
+    def test_save_reload_edit_and_clear(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data" / "dictation_glossary.txt"
+            self.assertEqual(load_dictation_glossary(path), ())
+            self.assertFalse(path.exists())
+            terms = save_dictation_glossary(path, "  L’Éclat   Bleu \n\nL’éclat bleu\r\niMarque\nMaison, Atelier; Sud")
+            self.assertEqual(terms, ("L’Éclat Bleu", "iMarque", "Maison, Atelier; Sud"))
+            self.assertEqual(load_dictation_glossary(path), terms)
+            save_dictation_glossary(path, "iMarque")
+            self.assertEqual(load_dictation_glossary(path), ("iMarque",))
+            save_dictation_glossary(path, "")
+            self.assertEqual(load_dictation_glossary(path), ())
+
+    def test_failed_save_preserves_previous_terms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dictation_glossary.txt"
+            save_dictation_glossary(path, "Première graphie")
+            with patch.object(Path, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+                save_dictation_glossary(path, "Autre graphie")
+            with self.assertRaisesRegex(ValueError, "limite de 60"):
+                save_dictation_glossary(path, "x" * 61)
+            self.assertEqual(load_dictation_glossary(path), ("Première graphie",))
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
 
 if __name__ == "__main__":

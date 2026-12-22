@@ -81,9 +81,12 @@ from medical_transcription import (
     MIN_VALIDATIONS_FOR_AUTOMATIC_CORRECTION,
     TRANSCRIPTION_OVERLAP_SECONDS,
     TRANSCRIPTION_WINDOW_SECONDS,
+    HotwordBundle,
     build_dynamic_whisper_prompt,
     build_hotword_bundle,
+    load_dictation_glossary,
     parse_permanent_hotwords,
+    save_dictation_glossary,
 )
 from progressive_transcription import deduplicate_transcription_overlap
 from stt_engine_manager import (
@@ -101,10 +104,10 @@ from stt_engine_manager import (
     normalize_engine_id,
 )
 from transcriber import Transcriber
-from transcription_cleaner import clean_transcription_text
+from transcription_cleaner import clean_fly_dictation_text, clean_transcription_text
 from transcription_draft import TranscriptionDraftStore
 from transcription_corrections import CorrectionStore, format_correction_review, propose_corrections
-from weda_context_manager import WedaContextManager
+from weda_context_manager import WedaContext, WedaContextManager, validate_connector_context
 from weda_import_manager import WedaImportManager
 from whisper_model_manager import WhisperModelManager, WhisperSettings, canonical_french_whisper_model_name
 
@@ -134,6 +137,7 @@ LEGACY_TRANSCRIPTION_TAB_LABELS = {
     "Transcription corrigée localement",
 }
 DICTATION_TRANSCRIPTION_FLUSH_TIMEOUT_SECONDS = 180.0
+DICTATION_MIC_START_TIMEOUT_SECONDS = 7.0
 FLY_DICTATION_CLIPBOARD_RESTORE_DELAY_MS = 150
 FLY_DICTATION_SHORT_AUDIO_SECONDS = 10.0
 WEDA_CONTEXT_REFRESH_TIMEOUT_MS = 30000
@@ -282,7 +286,7 @@ WHISPER_DEVICE_CHOICES = ("cpu", "cuda")
 WHISPER_COMPUTE_CHOICES = ("int8", "int8_float16", "float16", "float32")
 DEFAULT_FLY_WHISPER_INITIAL_PROMPT = (
     "Dictée médicale courte en français. Respecter les termes médicaux, médicaments, posologies, "
-    "unités et abréviations usuelles. Ne pas traduire. Ne pas produire d’anglais."
+    "unités et abréviations usuelles. Ne pas traduire. Ne pas produire d'anglais."
 )
 CUDA_RUNTIME_ERROR_PATTERNS = (
     "cublas",
@@ -507,6 +511,7 @@ class DocumentNowSnapshot:
     result: str | None
     status: str
     error: str | None
+    context_snapshot: WedaContext | None = None
 
 
 class AssistantApp:
@@ -561,6 +566,8 @@ class AssistantApp:
         )
         self.transcription_draft_store = TranscriptionDraftStore(self.data_dir / "last_transcription.json")
         self.correction_store = CorrectionStore(self.data_dir / "transcription_corrections.json")
+        self.dictation_glossary_path = self.data_dir / "dictation_glossary.txt"
+        self.dictation_glossary: tuple[str, ...] = ()
         self.model_manager = WhisperModelManager()
         self.stt_engine_manager = STTEngineManager(self.model_manager)
         self.transcriber = Transcriber(self.model_manager, self.get_stt_settings, stt_manager=self.stt_engine_manager)
@@ -598,6 +605,8 @@ class AssistantApp:
         self.dictation_run_id = 0
         self._recording_indicator_active = False
         self._recording_indicator_source = ""
+        self._recording_started_at: float | None = None
+        self._recording_duration_job: str | None = None
         self.tray_icon = None
         self.tray_thread: threading.Thread | None = None
         self.tray_hidden = False
@@ -659,11 +668,10 @@ class AssistantApp:
         self.stt_compare_faster_var = tk.BooleanVar(value=bool(benchmark_engines_config.get(FASTER_WHISPER_ENGINE_ID, True)))
         self.stt_compare_qwen_var = tk.BooleanVar(value=bool(benchmark_engines_config.get(QWEN3_ASR_ENGINE_ID, False)))
         self.stt_compare_voxtral_var = tk.BooleanVar(value=bool(benchmark_engines_config.get(VOXTRAL_ENGINE_ID, False)))
-        self.micro_device_options = list_input_devices()
-        self.micro_device_values = {label: value for label, value in self.micro_device_options}
-        self.micro_device_var = tk.StringVar(
-            value=self.micro_device_label_for_value(str(whisper_config.get("input_device") or ""))
-        )
+        self.micro_device_options: list[tuple[str, str]] = []
+        self.micro_device_values: dict[str, str] = {}
+        self.micro_device_var = tk.StringVar(value="Vérification des micros…")
+        self._checking_micro_devices = False
         self.prompt_var = tk.StringVar(value="")
         secondary_config = normalize_secondary_analysis_config(self.config.get("secondary_analysis", {}))
         tertiary_config = normalize_tertiary_analysis_config(self.config.get("tertiary_analysis", {}))
@@ -731,7 +739,7 @@ class AssistantApp:
         self.pdf_current_issues: list[dict] = []
         self.pdf_last_output_path = ""
 
-        self.micro_status_var = tk.StringVar(value="Micro prêt")
+        self.micro_status_var = tk.StringVar(value="Vérification des micros…")
         self.transcription_status_var = tk.StringVar(value="Transcription prête")
         self.model_status_var = tk.StringVar(value="Moteur STT: aucun")
         self.stt_status_var = tk.StringVar(value=f"STT: {self.stt_engine_var.get()}")
@@ -743,6 +751,7 @@ class AssistantApp:
         self.abbreviations_status_var = tk.StringVar(value="Abréviations: non chargées")
         self.message_attachment_status_var = tk.StringVar(value="Fichiers: aucun")
         self.fly_dictation_status_var = tk.StringVar(value="Volée: initialisation")
+        self.recording_duration_var = tk.StringVar(value="00:00")
         self.lmstudio_status_var = tk.StringVar(value="LM Studio: prêt")
         self.lmstudio_progress_var = tk.StringVar(value="")
         self.weda_patient_status_var = tk.StringVar(value="Patient WEDA: non reçu")
@@ -771,6 +780,7 @@ class AssistantApp:
         self._fly_cuda_runtime_failed = False
 
         self._build_ui()
+        self.reload_dictation_glossary()
         self.install_text_search_shortcuts()
         self.setup_tray_icon()
         self.install_live_message_refresh()
@@ -791,6 +801,7 @@ class AssistantApp:
         self.root.bind("<Configure>", self.on_root_configure, add="+")
         self.root.bind("<Unmap>", self.on_root_unmap, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh_micro_devices()
 
     def configure_material_theme(self) -> None:
         self.theme = dict(MATERIAL_DARK_THEME)
@@ -1370,9 +1381,11 @@ class AssistantApp:
         )
         self.document_now_button.pack(side=tk.LEFT, padx=(0, 8))
 
-        ttk.Label(top, text="Modèle").pack(side=tk.LEFT)
+        settings_bar = ttk.Frame(self.root, padding=(8, 0, 8, 6), style="Toolbar.TFrame")
+        settings_bar.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(settings_bar, text="Modèle").pack(side=tk.LEFT)
         self.model_combo = ttk.Combobox(
-            top,
+            settings_bar,
             textvariable=self.model_var,
             values=WHISPER_MODEL_CHOICES,
             width=16,
@@ -1381,9 +1394,9 @@ class AssistantApp:
         self.model_combo.pack(side=tk.LEFT, padx=(4, 8))
         self.model_combo.bind("<<ComboboxSelected>>", lambda _event: self.save_whisper_runtime_settings())
 
-        ttk.Label(top, text="Device").pack(side=tk.LEFT)
+        ttk.Label(settings_bar, text="Device").pack(side=tk.LEFT)
         self.device_combo = ttk.Combobox(
-            top,
+            settings_bar,
             textvariable=self.device_var,
             values=WHISPER_DEVICE_CHOICES,
             width=8,
@@ -1392,9 +1405,9 @@ class AssistantApp:
         self.device_combo.pack(side=tk.LEFT, padx=(4, 8))
         self.device_combo.bind("<<ComboboxSelected>>", lambda _event: self.save_whisper_runtime_settings())
 
-        ttk.Label(top, text="Compute").pack(side=tk.LEFT)
+        ttk.Label(settings_bar, text="Compute").pack(side=tk.LEFT)
         self.compute_combo = ttk.Combobox(
-            top,
+            settings_bar,
             textvariable=self.compute_var,
             values=WHISPER_COMPUTE_CHOICES,
             width=12,
@@ -1403,16 +1416,19 @@ class AssistantApp:
         self.compute_combo.pack(side=tk.LEFT, padx=(4, 8))
         self.compute_combo.bind("<<ComboboxSelected>>", lambda _event: self.save_whisper_runtime_settings())
 
-        ttk.Label(top, text="Micro").pack(side=tk.LEFT)
+        ttk.Label(settings_bar, text="Micro").pack(side=tk.LEFT)
         self.micro_device_combo = ttk.Combobox(
-            top,
+            settings_bar,
             textvariable=self.micro_device_var,
-            values=[label for label, _value in self.micro_device_options],
             width=26,
-            state="readonly",
+            state=tk.DISABLED,
         )
-        self.micro_device_combo.pack(side=tk.LEFT, padx=(4, 8))
+        self.micro_device_combo.pack(side=tk.LEFT, padx=(4, 4))
         self.micro_device_combo.bind("<<ComboboxSelected>>", lambda _event: self.save_micro_device())
+        self.refresh_micro_devices_button = ttk.Button(
+            settings_bar, text="↻", width=2, command=self.refresh_micro_devices
+        )
+        self.refresh_micro_devices_button.pack(side=tk.LEFT, padx=(0, 8))
 
         ttk.Button(top, text="Prévisualiser", command=self.preview_message).pack(side=tk.LEFT, padx=(12, 4))
         ttk.Button(top, text="Envoyer à LM Studio", command=self.send_to_lmstudio, style="Accent.TButton").pack(side=tk.LEFT, padx=4)
@@ -1427,9 +1443,9 @@ class AssistantApp:
         self.cancel_lmstudio_button.pack(side=tk.LEFT, padx=(4, 0))
         ttk.Label(top, textvariable=self.lmstudio_progress_var).pack(side=tk.LEFT, padx=(6, 0))
 
-        ttk.Label(top, text="Délai contexte (s)").pack(side=tk.LEFT, padx=(12, 4))
+        ttk.Label(settings_bar, text="Délai contexte (s)").pack(side=tk.LEFT, padx=(12, 4))
         self.context_delay_spinbox = tk.Spinbox(
-            top,
+            settings_bar,
             from_=0,
             to=300,
             increment=5,
@@ -1464,10 +1480,10 @@ class AssistantApp:
             connector_bar,
             textvariable=self.connector_start_key_var,
             values=key_values,
-            width=12,
+            width=10,
             state="readonly",
         )
-        self.connector_start_key_combo.pack(side=tk.LEFT, padx=(4, 12))
+        self.connector_start_key_combo.pack(side=tk.LEFT, padx=(4, 8))
         self.connector_start_key_combo.bind("<<ComboboxSelected>>", lambda _event: self.save_connector_settings())
 
         ttk.Label(connector_bar, text="Arrêt / envoi").pack(side=tk.LEFT)
@@ -1475,10 +1491,10 @@ class AssistantApp:
             connector_bar,
             textvariable=self.connector_stop_key_var,
             values=key_values,
-            width=12,
+            width=10,
             state="readonly",
         )
-        self.connector_stop_key_combo.pack(side=tk.LEFT, padx=(4, 12))
+        self.connector_stop_key_combo.pack(side=tk.LEFT, padx=(4, 8))
         self.connector_stop_key_combo.bind("<<ComboboxSelected>>", lambda _event: self.save_connector_settings())
 
         ttk.Label(connector_bar, text="Document maintenant").pack(side=tk.LEFT)
@@ -1486,14 +1502,21 @@ class AssistantApp:
             connector_bar,
             textvariable=self.connector_document_now_key_var,
             values=key_values,
-            width=12,
+            width=10,
             state="readonly",
         )
-        self.connector_document_now_key_combo.pack(side=tk.LEFT, padx=(4, 12))
+        self.connector_document_now_key_combo.pack(side=tk.LEFT, padx=(4, 8))
         self.connector_document_now_key_combo.bind(
             "<<ComboboxSelected>>",
             lambda _event: self.save_connector_settings(),
         )
+        ttk.Label(
+            connector_bar,
+            textvariable=self.recording_duration_var,
+            font=("Consolas", 10),
+            width=8,
+            anchor=tk.W,
+        ).pack(side=tk.LEFT)
 
         ttk.Button(connector_bar, text="Versions / comparer", command=self.show_quality_window).pack(
             side=tk.RIGHT,
@@ -1556,6 +1579,7 @@ class AssistantApp:
             variable=self.fly_dictation_enabled_var,
             command=self.save_fly_dictation_settings,
         ).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(fly_bar, text="Glossaire", command=self.edit_dictation_glossary).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Label(fly_bar, text="Maintenir").pack(side=tk.LEFT)
         self.fly_dictation_key_combo = ttk.Combobox(
             fly_bar,
@@ -1617,6 +1641,7 @@ class AssistantApp:
             buttons=[
                 ("Copier transcription", self.copy_transcription),
                 ("Effacer transcription", self.clear_transcription),
+                ("Glossaire", self.edit_dictation_glossary),
             ],
         )
         self.corrected_transcription_text = self._add_transcription_corrections_tab(
@@ -2276,7 +2301,7 @@ class AssistantApp:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         text.configure(yscrollcommand=scrollbar.set)
 
-        lexicon_frame = ttk.LabelFrame(frame, text="Lexique médical local permanent (un terme par ligne)", padding=6)
+        lexicon_frame = ttk.LabelFrame(frame, text="Lexique médical de la consultation (un terme par ligne)", padding=6)
         lexicon_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=False)
         self.permanent_hotwords_text = self.create_text_widget(lexicon_frame, wrap=tk.WORD, undo=True, height=5)
         self.permanent_hotwords_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -3819,9 +3844,9 @@ class AssistantApp:
         self.schedule_secondary_message_refresh()
         self.schedule_tertiary_message_refresh()
 
-    def build_lmstudio_message(self) -> tuple[str, dict[str, str]]:
+    def build_lmstudio_message(self, *, context_snapshot: WedaContext | None = None) -> tuple[str, dict[str, str]]:
         prompt_content = self.get_text(self.prompt_text) if self.include_prompt_var.get() else ""
-        variables = self.build_prompt_variables()
+        variables = self.build_prompt_variables(context_snapshot=context_snapshot)
         def render_message(working_variables: dict[str, str]) -> str:
             rendered = self.prompt_manager.render_prompt(prompt_content, working_variables) if prompt_content.strip() else ""
             rendered = self.append_missing_source_sections(prompt_content, rendered, working_variables)
@@ -3836,9 +3861,9 @@ class AssistantApp:
         )
         return message, variables
 
-    def refresh_sent_message(self) -> str:
+    def refresh_sent_message(self, *, context_snapshot: WedaContext | None = None) -> str:
         self._message_refresh_job = None
-        message, _variables = self.build_lmstudio_message()
+        message, _variables = self.build_lmstudio_message(context_snapshot=context_snapshot)
         self.set_text(self.sent_message_text, message, readonly=True)
         return message
 
@@ -4067,10 +4092,11 @@ class AssistantApp:
             }
         )
 
-    def build_document_now_patient_details(self) -> str:
+    def build_document_now_patient_details(self, context: WedaContext | None = None) -> str:
         if not self.is_patient_lock_enabled():
             return ""
-        context = self.context_manager.get_latest()
+        if context is None:
+            context = self.context_manager.get_latest()
         if not context:
             return ""
         lines = [
@@ -4086,6 +4112,7 @@ class AssistantApp:
         result=None,
         *,
         status: str = "snapshot_ready",
+        context_snapshot: WedaContext | None = None,
     ) -> DocumentNowSnapshot:
         prompt_id = self.current_document_now_prompt_id()
         prompt = self.prompt_manager.get(prompt_id) if prompt_id else None
@@ -4112,8 +4139,11 @@ class AssistantApp:
             transcript_text=self.get_clean_transcription_text(),
             transcript_duration_seconds=transcript_duration_seconds,
             transcript_segment_count=transcript_segment_count,
-            weda_context=self.get_active_weda_context_text() or None,
-            patient_details=self.build_document_now_patient_details() or None,
+            weda_context=(
+                context_snapshot.to_prompt_text() if context_snapshot is not None
+                else self.get_active_weda_context_text()
+            ) or None,
+            patient_details=self.build_document_now_patient_details(context_snapshot) or None,
             date_today=date.today().strftime("%d/%m/%Y"),
             document_type="document_intermediaire",
             prompt_id=prompt.id if prompt else prompt_id or None,
@@ -4123,10 +4153,11 @@ class AssistantApp:
             result=None,
             status=status,
             error=None,
+            context_snapshot=context_snapshot,
         )
 
     def build_document_now_prompt_variables(self, snapshot: DocumentNowSnapshot) -> dict[str, str]:
-        variables = self.build_prompt_variables()
+        variables = self.build_prompt_variables(context_snapshot=snapshot.context_snapshot)
         include_prompt = bool(self.include_prompt_var.get())
         include_context = bool(self.include_context_var.get()) and self.is_patient_lock_enabled()
         include_transcription = bool(self.include_transcription_var.get())
@@ -4268,8 +4299,19 @@ class AssistantApp:
             self.document_now_status_var.set("Document maintenant: checkpoint déjà en attente de transcription")
             return
 
+        context_snapshot = None
+        recording_job = self.get_bound_connector_job()
+        if recording_job:
+            context_snapshot = self.context_manager.get_latest()
+            if context_snapshot is None or not patient_ids_match(recording_job["patient_id"], context_snapshot.patient_id):
+                self.document_now_status_var.set("Document maintenant: charge le dossier WEDA de la dictée")
+                return
+
         checkpoint_id = f"checkpoint-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        self.document_now_pending_checkpoints[checkpoint_id] = {"created_at": time.time()}
+        self.document_now_pending_checkpoints[checkpoint_id] = {
+            "created_at": time.time(),
+            "context_snapshot": context_snapshot,
+        }
         self.document_now_status_var.set("Document maintenant: checkpoint demandé, flush du segment audio")
         self.log_debug(
             "info",
@@ -4288,7 +4330,7 @@ class AssistantApp:
             return
 
         self.document_now_pending_checkpoints.pop(checkpoint_id, None)
-        snapshot = self.create_document_now_snapshot(checkpoint_id, status="snapshot_ready")
+        snapshot = self.create_document_now_snapshot(checkpoint_id, context_snapshot=context_snapshot)
         self.run_document_now_snapshot(snapshot, trigger="no_active_recording")
 
     def request_connector_document_now_checkpoint(
@@ -4303,12 +4345,7 @@ class AssistantApp:
         if self.document_now_pending_checkpoints:
             raise RuntimeError("Un checkpoint « Document maintenant » est déjà en attente.")
         context = self.context_manager.get_latest()
-        if (
-            context is not None
-            and expected_patient_id
-            and context.patient_id
-            and not patient_ids_match(context.patient_id, expected_patient_id)
-        ):
+        if expected_patient_id and (context is None or not patient_ids_match(context.patient_id, expected_patient_id)):
             raise RuntimeError(
                 "Le patient WEDA actif ne correspond pas au contexte chargé dans DrFloW."
             )
@@ -4323,6 +4360,7 @@ class AssistantApp:
             "created_at": time.time(),
             "trigger": "connector_weda",
             "connector_job_id": job_id,
+            "context_snapshot": context,
         }
         self.set_document_now_connector_job(
             {
@@ -4351,7 +4389,7 @@ class AssistantApp:
             return
 
         self.document_now_pending_checkpoints.pop(checkpoint_id, None)
-        snapshot = self.create_document_now_snapshot(checkpoint_id, status="snapshot_ready")
+        snapshot = self.create_document_now_snapshot(checkpoint_id, context_snapshot=context)
         self.set_document_now_connector_job(
             {
                 "status": "generating",
@@ -4374,8 +4412,12 @@ class AssistantApp:
         if not checkpoint_ids:
             return
         for checkpoint_id in checkpoint_ids:
-            checkpoint = self.document_now_pending_checkpoints.pop(checkpoint_id, None) or {}
-            snapshot = self.create_document_now_snapshot(checkpoint_id, result, status="snapshot_ready")
+            checkpoint = self.document_now_pending_checkpoints.pop(checkpoint_id, None)
+            if checkpoint is None:
+                continue
+            snapshot = self.create_document_now_snapshot(
+                checkpoint_id, result, context_snapshot=checkpoint.get("context_snapshot")
+            )
             connector_job_id = str(checkpoint.get("connector_job_id") or "")
             if connector_job_id:
                 self.set_document_now_connector_job(
@@ -4476,9 +4518,14 @@ class AssistantApp:
 
     def on_document_now_response(self, snapshot_id: str, response, sent_message: str) -> None:
         self.stop_lmstudio_spinner(DOCUMENT_NOW_SPINNER_KEY)
-        snapshot = self.document_now_snapshots.get(snapshot_id) or self.document_now_current_snapshot
+        snapshot = self.document_now_snapshots.get(snapshot_id)
+        if snapshot is None:
+            self.discard_pending_result_patient_binding("document_now")
+            return
         result_text = self.apply_abbreviations_to_lmstudio_result(response.text, "Document maintenant")
-        result_payload = self.remember_weda_result_payload("document_now", result_text)
+        result_payload = self.remember_weda_result_payload(
+            "document_now", result_text, context_snapshot=snapshot.context_snapshot
+        )
         self.record_generation_metric(
             "document_now",
             "document_now",
@@ -4585,6 +4632,16 @@ class AssistantApp:
     ) -> bool:
         job = self.get_document_now_connector_job()
         if not job or job.get("snapshot_id") != snapshot_id:
+            return False
+        if job.get("patient_id") and not patient_ids_match(
+            job["patient_id"], getattr(self.context_manager.get_latest(), "patient_id", "")
+        ):
+            message = "Le document est prêt dans DrFloW pour le dossier de la dictée."
+            self.set_document_now_connector_job(
+                {"status": "error", "message": message, "clipboard_copied": False},
+                job_id=job["id"],
+            )
+            self.document_now_status_var.set(message)
             return False
         try:
             copied = bool(self.copy_rich_result_source("document_now"))
@@ -5104,7 +5161,7 @@ class AssistantApp:
                 settings_provider=self.get_public_settings,
                 connector_start_handler=self.connector_start,
                 connector_stop_handler=self.connector_stop,
-                connector_status_provider=self.get_connector_job,
+                connector_status_provider=self.get_bound_connector_job,
                 connector_document_now_handler=self.connector_document_now,
                 connector_document_now_status_provider=self.get_document_now_connector_job,
                 context_refresh_provider=self.get_weda_context_refresh_request,
@@ -5113,6 +5170,7 @@ class AssistantApp:
                 fly_dictation_start_handler=self.fly_dictation_start,
                 fly_dictation_stop_handler=self.fly_dictation_stop,
                 fly_dictation_status_provider=self.get_fly_dictation_state,
+                context_handler=self.receive_weda_context,
                 on_context=self.on_server_context,
                 on_import_status=self.on_import_status,
                 on_debug_log=self.on_debug_log,
@@ -5264,9 +5322,8 @@ class AssistantApp:
 
     def capture_whisper_runtime_settings(self) -> None:
         model, device, compute_type = self.normalize_whisper_runtime_values()
-        input_device = self.selected_input_device() if hasattr(self, "micro_device_var") else str(
-            self.config.get("whisper", {}).get("input_device") or ""
-        )
+        input_device = self.config.get("whisper", {}).get("input_device")
+        input_device = "" if input_device is None else str(input_device)
         initial_prompt = self.get_active_whisper_initial_prompt_text() or DEFAULT_WHISPER_INITIAL_PROMPT
         faster = self.config.setdefault("faster_whisper", {})
         faster.update(
@@ -5436,6 +5493,22 @@ class AssistantApp:
         except Exception as exc:
             self.log_debug("error", "stt", "stt_settings_save_error", str(exc), {"engine": engine_id})
 
+    def get_dictation_capture_settings(self) -> dict:
+        whisper = self.config.get("whisper", {})
+        faster = self.config.get("faster_whisper", {})
+        return {
+            "segment_seconds": faster.get(
+                "segment_seconds", whisper.get("segment_seconds", TRANSCRIPTION_WINDOW_SECONDS)
+            ),
+            "overlap_seconds": faster.get(
+                "overlap_seconds", whisper.get("overlap_seconds", TRANSCRIPTION_OVERLAP_SECONDS)
+            ),
+            "sample_rate": whisper.get("sample_rate", 16000),
+            "input_device": self.selected_input_device(),
+            "auto_delete_audio": bool(self.config.get("security", {}).get("auto_delete_audio", True))
+            and not self.stt_keep_audio_var.get(),
+        }
+
     def get_stt_settings(self) -> dict:
         engine_id = self.selected_stt_engine_id() if hasattr(self, "stt_engine_var") else FASTER_WHISPER_ENGINE_ID
         config = {
@@ -5511,22 +5584,19 @@ class AssistantApp:
             else medical_config.get("permanent_hotwords", DEFAULT_PERMANENT_MEDICAL_HOTWORDS)
         )
         correction_hotwords = self.correction_store.hotwords() if hasattr(self, "correction_store") else []
-        hotword_bundle = build_hotword_bundle(
+        hotword_bundle = self.dictation_hotwords(
             permanent_hotwords,
             weda_context,
             correction_hotwords,
             include_weda=use_dynamic_hotwords,
-            max_hotwords=int(medical_config.get("max_hotwords", MAX_HOTWORDS)),
-            max_hotword_length=int(medical_config.get("max_hotword_length", MAX_HOTWORD_LENGTH)),
-            max_characters=int(medical_config.get("max_hotwords_characters", MAX_HOTWORDS_CHARACTERS)),
         )
         faster["initial_prompt"] = final_prompt
-        faster["hotwords"] = hotword_bundle.faster_whisper_value
-        faster["hotwords_count"] = len(hotword_bundle.final)
+        faster.update(hotword_bundle.whisper_options())
         config["medical_whisper_diagnostics"] = {
             "base_prompt": self.get_active_whisper_initial_prompt_text() or DEFAULT_WHISPER_INITIAL_PROMPT,
             "dynamic_context": dynamic_context,
             "final_prompt": final_prompt,
+            "glossary_count": len(hotword_bundle.glossary),
             "permanent_hotwords_count": len(hotword_bundle.permanent),
             "weda_hotwords_count": len(hotword_bundle.weda),
             "correction_hotwords_count": len(hotword_bundle.corrections),
@@ -5563,20 +5633,9 @@ class AssistantApp:
             if engine_id == VOXTRAL_ENGINE_ID:
                 target["server_url"] = self.stt_server_url_var.get().strip() or "http://127.0.0.1:8000"
 
-        auto_delete_audio = bool(self.config.get("security", {}).get("auto_delete_audio", True))
-        if bool(config["stt"].get("keep_audio_for_benchmark", False)):
-            auto_delete_audio = False
         return {
             **config,
-            "segment_seconds": faster.get(
-                "segment_seconds", legacy.get("segment_seconds", TRANSCRIPTION_WINDOW_SECONDS)
-            ),
-            "overlap_seconds": faster.get(
-                "overlap_seconds", legacy.get("overlap_seconds", TRANSCRIPTION_OVERLAP_SECONDS)
-            ),
-            "sample_rate": legacy.get("sample_rate", 16000),
-            "input_device": self.selected_input_device(),
-            "auto_delete_audio": auto_delete_audio,
+            **self.get_dictation_capture_settings(),
         }
 
     def load_active_stt_engine(self) -> None:
@@ -5864,15 +5923,15 @@ class AssistantApp:
                 "vad_filter": bool_setting("vad_filter", False),
                 "without_timestamps": bool_setting("without_timestamps", True),
                 "max_new_tokens": int_setting("max_new_tokens", 128, 16, 256),
+                # Whisper reproduit parfois l’apostrophe typographique du prompt aux pauses.
+                # Les configurations existantes contiennent encore l’ancien prompt.
                 "initial_prompt": str(
                     fly_config.get("initial_prompt", DEFAULT_FLY_WHISPER_INITIAL_PROMPT)
                     or ""
-                ),
-                # La volée reste une dictée autonome : le contexte WEDA
-                # et les hotwords de la consultation principale ne doivent pas
-                # consommer la fenêtre de décodage du modèle Turbo.
-                "hotwords": "",
-                "hotwords_count": 0,
+                ).replace("’", "'"),
+                # Seul le glossaire personnel accompagne une dictée hors consultation.
+                "stt_context_bias": "",
+                **self.dictation_hotwords().whisper_options(),
             }
         )
         if getattr(self, "_fly_cuda_runtime_failed", False) and str(settings.get("device") or "").lower() == "cuda":
@@ -5888,17 +5947,56 @@ class AssistantApp:
         settings["audio_filter"] = audio_filter
         return settings
 
-    def micro_device_label_for_value(self, value: str) -> str:
-        for label, device_value in self.micro_device_options:
-            if str(device_value) == str(value):
-                return label
-        return self.micro_device_options[0][0] if self.micro_device_options else "Micro par défaut"
+    def refresh_micro_devices(self) -> None:
+        if self._closing or self._checking_micro_devices:
+            return
+        if self._fly_recording or (self.session and self.session.is_running()):
+            return
+
+        sample_rate = self.config.get("whisper", {}).get("sample_rate") or 16000
+        self._checking_micro_devices = True
+        self.micro_device_combo.configure(state=tk.DISABLED)
+        self.refresh_micro_devices_button.configure(state=tk.DISABLED)
+        self.micro_status_var.set("Vérification des micros…")
+
+        def worker():
+            options = list_input_devices(sample_rate=sample_rate)
+            if not self._closing:
+                self.root.after(0, self.apply_micro_device_options, options)
+
+        threading.Thread(target=worker, name="drflow-microphone-check", daemon=True).start()
+
+    def apply_micro_device_options(self, options: list[tuple[str, str]]) -> None:
+        if self._closing:
+            return
+        self._checking_micro_devices = False
+        self.micro_device_options = options
+        self.micro_device_values = dict(options)
+        preferred = self.config.get("whisper", {}).get("input_device")
+        preferred = "" if preferred is None else str(preferred)
+        labels_by_device = {value: label for label, value in options}
+        label = labels_by_device.get(preferred, options[0][0]) if options else "Aucun micro accessible"
+        self.micro_device_var.set(label)
+        self.micro_device_combo.configure(
+            values=list(self.micro_device_values),
+            state="readonly" if options else tk.DISABLED,
+        )
+        self.refresh_micro_devices_button.configure(state=tk.NORMAL)
+        self.micro_status_var.set("Micro prêt" if options else "Aucun micro accessible")
+
+    def microphone_unavailable_reason(self) -> str:
+        if self._checking_micro_devices:
+            return "Vérification des micros en cours."
+        if not self.micro_device_options:
+            return "Aucun micro accessible. Actualisez la liste avec ↻."
+        return ""
 
     def selected_input_device(self) -> str:
         return self.micro_device_values.get(self.micro_device_var.get(), "")
 
     def save_micro_device(self) -> None:
         value = self.selected_input_device()
+        self.config.setdefault("whisper", {})["input_device"] = value
         self.capture_whisper_runtime_settings()
         try:
             save_json(BASE_DIR / "config.json", self.config)
@@ -5977,8 +6075,12 @@ class AssistantApp:
             return f_key
         return text or "²"
 
-    def fly_dictation_keyboard_key_name(self, value: str) -> str:
+    def fly_dictation_keyboard_key_name(self, value: str) -> str | int:
         key = self.normalize_fly_dictation_key(value)
+        if key == "²":
+            # Sur AZERTY, keyboard peut associer le nom « ² » à 41 et à 40 (ù/%).
+            # Seule la touche physique à gauche du 1 doit déclencher la dictée.
+            return 41
         aliases = {
             "PageUp": "page up",
             "PageDown": "page down",
@@ -5989,14 +6091,6 @@ class AssistantApp:
         if re.fullmatch(r"F(?:[1-9]|1[0-2])", key):
             return key.lower()
         return key.lower() if len(key) > 1 else key
-
-    def fly_dictation_keyboard_key_candidates(self, value: str) -> list[str | int]:
-        key = self.normalize_fly_dictation_key(value)
-        candidates: list[str | int] = []
-        if key == "²":
-            candidates.append(41)
-        candidates.append(self.fly_dictation_keyboard_key_name(key))
-        return candidates
 
     def get_fly_dictation_settings(self) -> dict:
         fly_config = self.config.get("fly_dictation", {})
@@ -6225,49 +6319,27 @@ class AssistantApp:
             self.log_debug("warning", "app", "fly_dictation_keyboard_import_error", str(exc))
             return
 
-        installed_key_name = None
-        installed_key_names = []
-        hook_handles = []
-        last_error = None
+        key_name = self.fly_dictation_keyboard_key_name(settings["key"])
+
+        def handle_key(event) -> bool:
+            if event.event_type == keyboard.KEY_DOWN:
+                self.on_fly_dictation_key_pressed()
+            elif event.event_type == keyboard.KEY_UP:
+                self.on_fly_dictation_key_released()
+            return False
+
         try:
-            for key_name in self.fly_dictation_keyboard_key_candidates(settings["key"]):
-                press_handle = None
-                release_handle = None
-                try:
-                    press_handle = keyboard.on_press_key(
-                        key_name,
-                        lambda _event: self.on_fly_dictation_key_pressed(),
-                        suppress=True,
-                    )
-                    release_handle = keyboard.on_release_key(
-                        key_name,
-                        lambda _event: self.on_fly_dictation_key_released(),
-                        suppress=True,
-                    )
-                    installed_key_name = key_name
-                    installed_key_names.append(key_name)
-                    hook_handles.extend([press_handle, release_handle])
-                except Exception as exc:
-                    last_error = exc
-                    for handle in (press_handle, release_handle):
-                        if handle is None:
-                            continue
-                        try:
-                            keyboard.unhook(handle)
-                        except Exception:
-                            pass
-                    continue
-            if not hook_handles:
-                raise last_error or RuntimeError("Raccourci global non reconnu.")
+            # Un seul abonnement permet de retirer les deux événements ensemble.
+            handle = keyboard.hook_key(key_name, handle_key, suppress=True)
             self._fly_keyboard = keyboard
-            self._fly_dictation_hook_handles = hook_handles
+            self._fly_dictation_hook_handles = [handle]
             self.fly_dictation_status_var.set(f"Volée: maintenir {settings['key']}")
             self.log_debug(
                 "info",
                 "app",
                 "fly_dictation_hotkey_installed",
                 "Raccourci global de dictée à la volée installé.",
-                {"key": settings["key"], "keyboard_key": installed_key_name, "keyboard_keys": installed_key_names},
+                {"key": settings["key"], "keyboard_key": key_name, "keyboard_keys": [key_name]},
             )
         except Exception as exc:
             self.fly_dictation_status_var.set("Volée: raccourci non installé")
@@ -6276,7 +6348,7 @@ class AssistantApp:
                 "app",
                 "fly_dictation_hotkey_install_error",
                 str(exc),
-                {"key": settings["key"], "keyboard_candidates": self.fly_dictation_keyboard_key_candidates(settings["key"])},
+                {"key": settings["key"], "keyboard_candidates": [key_name]},
             )
 
     def get_fly_dictation_state(self) -> dict:
@@ -6309,6 +6381,11 @@ class AssistantApp:
                     "status": "disabled",
                     "message": "Dictée à la volée inactive.",
                 }
+
+            unavailable = self.microphone_unavailable_reason()
+            if unavailable:
+                self.fly_dictation_status_var.set(unavailable)
+                return {**self.get_fly_dictation_state(), "status": "error", "message": unavailable}
 
             with self._fly_dictation_lock:
                 already_down = self._fly_dictation_key_down
@@ -6383,6 +6460,11 @@ class AssistantApp:
                 "fly_dictation_ignored_regular_dictation_running",
                 "Dictée à la volée ignorée car une dictée segmentée est déjà active.",
             )
+            return
+
+        unavailable = self.microphone_unavailable_reason()
+        if unavailable:
+            self.fly_dictation_status_var.set(unavailable)
             return
 
         whisper_settings = self.get_fly_whisper_settings()
@@ -6650,7 +6732,9 @@ class AssistantApp:
         self.copy_and_paste_fly_dictation_text(result.text)
 
     def copy_and_paste_fly_dictation_text(self, text: str) -> None:
-        value = clean_transcription_text(str(text or "").strip(), self.config.get("transcription_cleaning", {}))
+        value = clean_fly_dictation_text(
+            text, self.config.get("transcription_cleaning", {}), glossary=self.dictation_glossary,
+        )
         if not value:
             self.fly_dictation_status_var.set("Volée: texte vide")
             return
@@ -6892,68 +6976,118 @@ class AssistantApp:
             "label": self.get_recording_indicator_label(self._recording_indicator_source),
         }
 
-    def set_recording_indicator(self, active: bool, source: str = "classic") -> None:
+    def update_recording_duration(self) -> None:
+        if self._recording_started_at is None:
+            return
+        elapsed_seconds = int(time.monotonic() - self._recording_started_at)
+        hours, remainder = divmod(elapsed_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        duration = f"{minutes:02d}:{seconds:02d}"
+        self.recording_duration_var.set(f"{hours:02d}:{duration}" if hours else duration)
+        if self._recording_indicator_active:
+            self._recording_duration_job = self.root.after(200, self.update_recording_duration)
+
+    def set_recording_indicator(
+        self, active: bool, source: str = "classic", *, started_at: float | None = None
+    ) -> None:
         self._recording_indicator_active = bool(active)
         self._recording_indicator_source = str(source or "classic") if active else ""
 
+        if self._recording_duration_job is not None:
+            self.root.after_cancel(self._recording_duration_job)
+            self._recording_duration_job = None
+        if active:
+            self._recording_started_at = started_at if started_at is not None else time.monotonic()
+        self.update_recording_duration()
+        if not active:
+            self._recording_started_at = None
+
         label = self.get_recording_indicator_label(self._recording_indicator_source)
         self.root.title(f"[{label}] {self.base_window_title}" if active else self.base_window_title)
-        self.update_tray_icon()
 
-        if not hasattr(self, "recording_badge"):
-            return
-        if active:
-            self.recording_badge.configure(text=label)
-            if not self.recording_badge.winfo_ismapped():
-                self.recording_badge.pack(
-                    side=tk.LEFT,
-                    padx=(0, 8),
-                    before=self.continue_dictation_button,
-                )
-        else:
-            self.recording_badge.pack_forget()
+        if hasattr(self, "recording_badge"):
+            if active:
+                self.recording_badge.configure(text=label)
+                if not self.recording_badge.winfo_ismapped():
+                    self.recording_badge.pack(
+                        side=tk.LEFT,
+                        padx=(0, 8),
+                        before=self.continue_dictation_button,
+                    )
+            else:
+                self.recording_badge.pack_forget()
+        self.root.after_idle(self.update_tray_icon)
 
     def continue_dictation(self) -> None:
         self.start_dictation(reset_session=False, recording_source="classic")
 
     def new_dictation(self) -> None:
-        self.reset_session_fields()
         self.start_dictation(reset_session=True, recording_source="classic")
 
-    def start_dictation(self, *, reset_session: bool, recording_source: str = "classic") -> None:
+    def start_dictation(
+        self, *, reset_session: bool, recording_source: str = "classic"
+    ) -> SegmentedDictationSession | None:
+        unavailable = self.microphone_unavailable_reason()
+        if unavailable:
+            self.micro_status_var.set(unavailable)
+            if recording_source == "connector":
+                raise RuntimeError(unavailable)
+            return
+
         if self.session and self.session.is_running():
             return
 
         connector_mode = recording_source == "connector"
-        self.set_patient_lock_mode(
-            connector_mode,
-            source="connector_weda" if connector_mode else "local_recording",
-        )
+        capture_settings = self.get_dictation_capture_settings()
         self.dictation_run_id += 1
         run_id = self.dictation_run_id
-        self.session = SegmentedDictationSession(
+        session = SegmentedDictationSession(
             transcriber=self.transcriber,
-            settings_provider=self.get_stt_settings,
+            settings_provider=lambda: capture_settings,
             on_status=lambda message: self.root.after(0, self.transcription_status_var.set, message),
+            on_recording_started=lambda started_at: self.root.after(
+                0, self.on_dictation_recording_started, started_at, run_id, recording_source, capture_settings
+            ),
             on_segment_started=lambda index: self.root.after(0, self.on_segment_started, index, run_id),
             on_transcription=lambda result: self.root.after(0, self.on_transcription_result, result, run_id),
             on_error=lambda error: self.root.after(0, self.on_session_error, error, run_id),
         )
+        self.session = session
         self.set_dictation_buttons_running(True)
-        self.set_recording_indicator(True, recording_source)
+        self.micro_status_var.set("Micro: ouverture…")
+        try:
+            session.start()
+            if reset_session:
+                self.reset_session_fields()
+            self.set_patient_lock_mode(
+                connector_mode,
+                source="connector_weda" if connector_mode else "local_recording",
+            )
+        except Exception:
+            session.stop()
+            self.set_dictation_buttons_running(False)
+            raise
+        return session
+
+    def on_dictation_recording_started(
+        self, started_at: float, run_id: int, recording_source: str, capture_settings: dict
+    ) -> None:
+        if run_id != self.dictation_run_id or not self.session or not self.session.is_recording():
+            return
+        self.set_recording_indicator(True, recording_source, started_at=started_at)
         self.micro_status_var.set("Micro: écoute en cours")
-        self.log_debug(
+        self.root.after_idle(
+            self.log_debug,
             "info",
             "app",
             "dictation_started",
-            "Nouvelle dictée démarrée." if reset_session else "Dictée poursuivie.",
+            "Microphone ouvert pour la dictée.",
             {
-                **self.get_stt_settings(),
-                "reset_session": reset_session,
+                **capture_settings,
+                "recording_source": recording_source,
                 "dictation_run_id": run_id,
             },
         )
-        self.session.start()
 
     def stop_dictation(self):
         session = self.session if self.session and not self.session.is_finished() else None
@@ -6993,11 +7127,6 @@ class AssistantApp:
         self.stop_dictation_button.configure(state=tk.DISABLED)
 
     def reset_session_fields(self) -> None:
-        self.dictation_run_id += 1
-        if self.session and self.session.is_running():
-            self.session.stop()
-        self.set_recording_indicator(False)
-
         self.context_manager.clear()
         self.import_manager.clear()
         self.rich_result_payloads.clear()
@@ -7035,9 +7164,11 @@ class AssistantApp:
         self.schedule_document_now_message_refresh()
         self.log_debug("info", "app", "dictation_session_reset", "Données de session dictée effacées.")
 
-    def set_connector_job(self, updates: dict, *, replace: bool = False) -> dict:
+    def set_connector_job(self, updates: dict, *, job_id: str = "", replace: bool = False) -> dict:
         with self._connector_lock:
             current = {} if replace or self.connector_job is None else dict(self.connector_job)
+            if job_id and current.get("id") != job_id:
+                return {}
             current.update(updates)
             current["updated_at"] = time.time()
             self.connector_job = current
@@ -7050,6 +7181,12 @@ class AssistantApp:
             if job_id and self.connector_job.get("id") != job_id:
                 return None
             return dict(self.connector_job)
+
+    def get_bound_connector_job(self, job_id: str = "") -> dict | None:
+        job = self.get_connector_job(job_id)
+        if job and job.get("dictation_run_id") == self.dictation_run_id:
+            return job
+        return None
 
     def set_document_now_connector_job(
         self,
@@ -7081,9 +7218,14 @@ class AssistantApp:
 
     def connector_document_now(self, payload: dict | None = None) -> dict:
         payload = payload or {}
+        patient_id = normalize_patient_id(payload.get("patient_id"))
+        if not patient_id:
+            return {"status": "error", "message": "Identifiant du dossier WEDA introuvable."}
         active_job = self.get_document_now_connector_job()
         if active_job and active_job.get("status") in {"waiting_transcription", "generating"}:
-            return active_job
+            if patient_ids_match(patient_id, active_job["patient_id"]):
+                return active_job
+            return {"status": "error", "message": "Un document intermédiaire est en cours pour un autre dossier WEDA."}
 
         job_id = uuid.uuid4().hex
         job = self.set_document_now_connector_job(
@@ -7091,7 +7233,7 @@ class AssistantApp:
                 "id": job_id,
                 "status": "starting",
                 "message": "Préparation de « Document maintenant ».",
-                "patient_id": str(payload.get("patient_id") or ""),
+                "patient_id": patient_id,
                 "patient_identity": str(payload.get("patient_identity") or ""),
                 "page_url": str(payload.get("page_url") or ""),
                 "created_at": time.time(),
@@ -7108,14 +7250,17 @@ class AssistantApp:
                 job_id=job_id,
             )
 
+        def ui_request():
+            recording_job = self.get_bound_connector_job()
+            recording_id = str(payload.get("job_id") or "")
+            if recording_id and (not recording_job or recording_job["id"] != recording_id):
+                raise RuntimeError("Aucune dictée WEDA correspondante dans DrFloW.")
+            if recording_job and not patient_ids_match(recording_job["patient_id"], patient_id):
+                raise RuntimeError("Reviens au dossier WEDA dont le contexte a été collecté.")
+            self.request_connector_document_now_checkpoint(job_id, expected_patient_id=patient_id)
+
         try:
-            self.call_ui_sync(
-                lambda: self.request_connector_document_now_checkpoint(
-                    job_id,
-                    expected_patient_id=str(payload.get("patient_id") or ""),
-                ),
-                timeout_seconds=15,
-            )
+            self.call_ui_sync(ui_request, timeout_seconds=15)
             job = self.get_document_now_connector_job(job_id) or job
             self.log_debug(
                 "info",
@@ -7141,74 +7286,136 @@ class AssistantApp:
         return job
 
     def connector_start(self, payload: dict | None = None) -> dict:
-        payload = payload or {}
+        requested_at = time.monotonic()
+        deadline = requested_at + DICTATION_MIC_START_TIMEOUT_SECONDS
         if not self.get_connector_settings().get("enabled"):
-            return self.set_connector_job(
+            return {"status": "disabled", "message": "Connecteur WEDA désactivé dans l’application."}
+
+        def ui_start() -> tuple[SegmentedDictationSession, dict]:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Interface graphique indisponible.")
+            existing = self.get_bound_connector_job()
+            if self._fly_recording or (self.session and self.session.is_running()):
+                raise RuntimeError("Une dictée est déjà en cours dans DrFloW.")
+            if existing and existing["status"] in {
+                "starting", "stopping", "waiting_transcription_flush", "waiting_context", "generating",
+            }:
+                raise RuntimeError("Le résultat de la dictée précédente est en préparation.")
+            session = self.start_dictation(reset_session=True, recording_source="connector")
+            if session is None:
+                raise RuntimeError("La dictée n’a pas pu démarrer.")
+            if time.monotonic() >= deadline:
+                self.stop_dictation()
+                raise TimeoutError("Le démarrage de la dictée a pris trop de temps.")
+            job = self.set_connector_job(
                 {
                     "id": uuid.uuid4().hex,
-                    "status": "disabled",
-                    "message": "Connecteur WEDA désactivé dans l’application.",
-                    "patient_id": str(payload.get("patient_id") or ""),
+                    "status": "starting",
+                    "message": "Ouverture du micro…",
+                    "patient_id": "",
+                    "patient_identity": "",
+                    "page_url": "",
+                    "dictation_run_id": self.dictation_run_id,
+                    "created_at": time.time(),
+                    "context_capture_at": time.time() + self.get_context_capture_delay_seconds(),
                 },
                 replace=True,
             )
-
-        job = self.set_connector_job(
-            {
-                "id": uuid.uuid4().hex,
-                "status": "starting",
-                "message": "Démarrage dictée connecteur.",
-                "patient_id": str(payload.get("patient_id") or ""),
-                "patient_identity": str(payload.get("patient_identity") or ""),
-                "page_url": str(payload.get("page_url") or ""),
-                "created_at": time.time(),
-            },
-            replace=True,
-        )
-
-        def ui_start():
-            self.reset_session_fields()
-            self.start_dictation(reset_session=True, recording_source="connector")
-            self.micro_status_var.set("Micro: connecteur en écoute")
+            return session, job
 
         try:
-            self.call_ui_sync(ui_start)
-            job = self.set_connector_job({"status": "recording", "message": "Dictée connecteur en cours."})
-            self.log_debug("info", "connector", "connector_start", "Connecteur WEDA démarré.", job)
+            session, job = self.call_ui_sync(ui_start, timeout_seconds=DICTATION_MIC_START_TIMEOUT_SECONDS)
         except Exception as exc:
-            job = self.set_connector_job({"status": "error", "message": str(exc), "error": str(exc)})
-            self.log_debug("error", "connector", "connector_start_error", str(exc), job)
-        return job
+            self.log_debug("error", "connector", "connector_start_error", str(exc))
+            return {"status": "error", "message": str(exc)}
+
+        try:
+            started_at = session.wait_until_started(max(0.0, deadline - time.monotonic()))
+            if not self.get_bound_connector_job(job["id"]):
+                raise RuntimeError("Cette dictée a été remplacée dans DrFloW.")
+            return self.set_connector_job(
+                {
+                    "status": "recording",
+                    "message": "Dictée connecteur en cours.",
+                    "startup_ms": round((started_at - requested_at) * 1000),
+                },
+                job_id=job["id"],
+            )
+        except Exception as exc:
+            session.stop()
+            error = {"status": "error", "message": str(exc)}
+            self.set_connector_job(error, job_id=job["id"])
+            if isinstance(exc, TimeoutError):
+                self.root.after(0, self.on_session_error, exc, job["dictation_run_id"])
+            self.log_debug("error", "connector", "connector_start_error", str(exc), {"job_id": job["id"]})
+            return error
 
     def connector_stop(self, payload: dict | None = None) -> dict:
         payload = payload or {}
-        job_id = uuid.uuid4().hex
-        job = self.set_connector_job(
-            {
-                "id": job_id,
-                "status": "stopping",
-                "message": "Arrêt dictée et préparation LM Studio.",
-                "patient_id": str(payload.get("patient_id") or ""),
-                "patient_identity": str(payload.get("patient_identity") or ""),
-                "page_url": str(payload.get("page_url") or ""),
-                "created_at": time.time(),
-            },
-            replace=True,
-        )
+        job_id = str(payload.get("job_id") or "")
+        stop_only = payload.get("stop_only") is True
+
+        def ui_stop():
+            if stop_only and not job_id:
+                raise RuntimeError("Identifiant de la dictée WEDA manquant.")
+            job = self.get_bound_connector_job(job_id)
+            if not job:
+                raise RuntimeError("Aucune dictée WEDA correspondante dans DrFloW.")
+            if stop_only or not job.get("patient_id"):
+                if job["status"] == "recording":
+                    self.stop_dictation()
+                    job = self.set_connector_job({
+                        "status": "recording_stopped",
+                        "message": (
+                            "Micro arrêté. Reviens au dossier du contexte et appuie sur la touche d’arrêt pour transmettre."
+                            if job.get("patient_id") else
+                            "Micro arrêté. Ouvre le dossier WEDA pour charger le contexte et transmettre."
+                        ),
+                    }, job_id=job["id"])
+                return job, None, False, None
+            if not patient_ids_match(job["patient_id"], payload.get("patient_id")):
+                raise RuntimeError("Reviens au dossier WEDA dont le contexte a été collecté avant de l’envoyer.")
+            if job["status"] == "recording":
+                session = self.stop_dictation()
+            elif job["status"] == "recording_stopped":
+                session = self.pending_dictation_session()
+            else:
+                return job, None, False, None
+            context_snapshot = self.context_manager.get_latest()
+            if not (
+                context_snapshot
+                and patient_ids_match(job["patient_id"], context_snapshot.patient_id)
+                and (context_snapshot.raw or {}).get("connector_job_id") == job["id"]
+                and context_snapshot.visible_text.strip()
+            ):
+                context_snapshot = None
+            job = self.set_connector_job(
+                {
+                    "status": "stopping",
+                    "message": "Arrêt dictée et préparation LM Studio.",
+                    "context_request_id": (
+                        uuid.uuid4().hex if payload.get("collect_after_stop") and context_snapshot is None else ""
+                    ),
+                    "context_reused": context_snapshot is not None,
+                },
+                job_id=job["id"],
+            )
+            return job, session, True, context_snapshot
 
         try:
-            stopped_session = self.call_ui_sync(self.stop_dictation)
+            job, stopped_session, start_worker, context_snapshot = self.call_ui_sync(ui_stop)
         except Exception as exc:
-            job = self.set_connector_job({"status": "error", "message": str(exc), "error": str(exc)})
+            job = {"status": "error", "message": str(exc)}
             self.log_debug("error", "connector", "connector_stop_error", str(exc), job)
             return job
 
-        threading.Thread(
-            target=self.run_connector_stop_worker,
-            args=(job_id, payload, stopped_session),
-            name="weda-connector-stop",
-            daemon=True,
-        ).start()
+        if start_worker:
+            threading.Thread(
+                target=self.run_connector_stop_worker,
+                args=(job, stopped_session, context_snapshot),
+                name="weda-connector-stop",
+                daemon=True,
+            ).start()
         return job
 
     def finalize_connector_primary_result(
@@ -7219,6 +7426,7 @@ class AssistantApp:
         result_payload: RichTextPayload,
         patient_id: str,
         patient_identity: str,
+        context_snapshot: WedaContext | None = None,
     ) -> None:
         self.record_generation_metric(
             "connector",
@@ -7237,7 +7445,10 @@ class AssistantApp:
                 "whisper_model": self.model_manager.active_label(),
                 "prompt_name": self.prompt_var.get(),
                 "transcription": self.get_clean_transcription_text(),
-                "weda_context": self.get_active_weda_context_text(),
+                "weda_context": (
+                    context_snapshot.to_prompt_text() if context_snapshot is not None
+                    else self.get_active_weda_context_text()
+                ),
                 "sent_message": message,
                 "lmstudio_result": result_payload.text,
                 "status": "connector_result_ready",
@@ -7245,7 +7456,10 @@ class AssistantApp:
                 "patient_identity": patient_identity,
             }
         )
-        if self.is_secondary_auto_run_enabled():
+        if self.is_secondary_auto_run_enabled() and (
+            context_snapshot is None
+            or patient_ids_match(patient_id, getattr(self.context_manager.get_latest(), "patient_id", ""))
+        ):
             self.log_debug(
                 "info",
                 "connector",
@@ -7258,92 +7472,90 @@ class AssistantApp:
                 primary_result=result_payload.text,
             )
 
-    def run_connector_stop_worker(self, job_id: str, payload: dict, stopped_session=None) -> None:
+    def run_connector_stop_worker(
+        self, recording_job: dict, stopped_session, context_snapshot: WedaContext | None = None
+    ) -> None:
+        job_id = recording_job["id"]
+        patient_id = recording_job["patient_id"]
+
+        def prepare_message(context: WedaContext | None) -> tuple[str, WedaContext]:
+            if not self.get_bound_connector_job(job_id):
+                raise RuntimeError("Cette dictée a été remplacée dans DrFloW.")
+            if context is None:
+                context = self.context_manager.get_latest()
+            if (
+                context is None or not patient_ids_match(patient_id, context.patient_id)
+                or (context.raw or {}).get("context_source") == "connector_start_binding"
+            ):
+                raise RuntimeError("L’historique du dossier rattaché à la dictée doit être chargé dans DrFloW.")
+            self.set_patient_lock_mode(True, source="connector_weda")
+            return self.refresh_sent_message(context_snapshot=context).strip(), context
+
         try:
             settings = self.get_connector_settings()
             if stopped_session and not stopped_session.is_finished():
                 self.set_connector_job({
                     "status": "waiting_transcription_flush",
                     "message": "Attente de la fin complète de la transcription.",
-                })
+                }, job_id=job_id)
                 self.wait_for_dictation_transcription(stopped_session)
 
-            self.set_connector_job({"status": "generating", "message": "Envoi à LM Studio."})
-            self.call_ui_sync(
-                lambda: self.set_patient_lock_mode(True, source="connector_weda"),
-                timeout_seconds=10,
-            )
-            self.call_ui_sync(self.refresh_context_from_manager, timeout_seconds=10)
-            context_ready = self.call_ui_sync(
-                lambda: self.require_fresh_patient_context(
-                    "Génération depuis le connecteur WEDA",
-                    require_patient_id=True,
-                ),
-                timeout_seconds=30,
-            )
-            if not context_ready:
-                raise RuntimeError("Le contexte patient WEDA doit être confirmé avant la génération.")
-            context = self.context_manager.get_latest()
-            expected_patient_id = normalize_patient_id(payload.get("patient_id"))
-            if (
-                expected_patient_id
-                and context is not None
-                and not patient_ids_match(context.patient_id, expected_patient_id)
-            ):
-                raise RuntimeError("Le patient WEDA actif ne correspond pas au contexte chargé dans DrFloW.")
-            message = self.call_ui_sync(lambda: self.refresh_sent_message().strip(), timeout_seconds=10)
+            context = context_snapshot
+            context_request_id = recording_job.get("context_request_id")
+            if context_request_id and context is None:
+                self.set_connector_job({
+                    "status": "waiting_context",
+                    "message": "Attente de l’historique du dossier WEDA.",
+                }, job_id=job_id)
+                context = self.context_manager.wait_for_connector_context(context_request_id, timeout=25)
+
+            self.set_connector_job({"status": "generating", "message": "Envoi à LM Studio."}, job_id=job_id)
+            message, context = self.call_ui_sync(lambda: prepare_message(context))
             if not message:
                 raise RuntimeError("Message LM Studio vide après arrêt de la dictée.")
 
             client = self.build_lmstudio_client()
             self.adjust_lmstudio_client_for_context(client, message, label="connecteur")
-            self.call_ui_sync(lambda: self.capture_pending_result_patient_binding("result_1"), timeout_seconds=10)
             response = self.chat_lmstudio_managed_blocking("connector", client, message)
-            context = self.context_manager.get_latest()
-            patient_id = context.patient_id if context else str(payload.get("patient_id") or "")
-            patient_identity = context.patient_identity if context else str(payload.get("patient_identity") or "")
-            result_payload = self.call_ui_sync(
-                lambda: self.remember_weda_result_payload(
+
+            def publish_result() -> dict:
+                if not self.get_bound_connector_job(job_id):
+                    raise RuntimeError("Cette dictée a été remplacée dans DrFloW.")
+                patient_identity = context.patient_identity or recording_job.get("patient_identity", "")
+                result_payload = self.remember_weda_result_payload(
                     "result_1",
                     self.apply_abbreviations_to_lmstudio_result(response.text, "Résultat connecteur"),
-                ),
-                timeout_seconds=10,
-            )
-            request = self.import_manager.prepare_result(
-                result_payload.text,
-                result_html=result_payload.html,
-                patient_id=patient_id,
-                patient_identity=patient_identity,
-                destination="connector_auto",
-            )
-
-            self.call_ui_sync(
-                lambda: self.finalize_connector_primary_result(
+                    context_snapshot=context,
+                )
+                request = self.import_manager.prepare_result(
+                    result_payload.text,
+                    result_html=result_payload.html,
+                    patient_id=patient_id,
+                    patient_identity=patient_identity,
+                    destination="connector_auto",
+                )
+                self.finalize_connector_primary_result(
                     response=response,
                     message=message,
                     result_payload=result_payload,
                     patient_id=patient_id,
                     patient_identity=patient_identity,
-                ),
-                timeout_seconds=10,
-            )
-            job = self.set_connector_job(
-                {
+                    context_snapshot=context,
+                )
+                return self.set_connector_job({
                     "status": "result_ready",
                     "message": "Résultat prêt pour insertion WEDA.",
                     "request_id": request.id,
-                    "patient_id": patient_id,
-                    "patient_identity": patient_identity,
                     "result_length": len(result_payload.text or ""),
                     "result_html_length": len(result_payload.html or ""),
                     "elapsed_seconds": response.elapsed_seconds,
                     "auto_return_home": bool(settings.get("auto_return_home", True)),
-                }
-            )
+                }, job_id=job_id)
+
+            job = self.call_ui_sync(publish_result)
             self.log_debug("info", "connector", "connector_result_ready", "Résultat connecteur prêt.", job)
         except Exception as exc:
             try:
-                self.call_ui_sync(lambda: self.discard_pending_result_patient_binding("result_1"), timeout_seconds=5)
                 status = "cancelled" if isinstance(exc, LmStudioCancelled) else "error"
                 self.call_ui_sync(
                     lambda metric_status=status, error=exc: self.record_generation_metric(
@@ -7356,7 +7568,10 @@ class AssistantApp:
                 )
             except Exception:
                 status = "error"
-            job = self.set_connector_job({"status": status, "message": str(exc), "error": str(exc)})
+            job = self.set_connector_job(
+                {"status": status, "message": str(exc), "error": str(exc)},
+                job_id=job_id,
+            )
             self.log_debug(
                 "info" if status == "cancelled" else "error",
                 "connector",
@@ -8180,6 +8395,71 @@ class AssistantApp:
         except Exception as exc:
             self.log_debug("error", "app", "medical_transcription_settings_save_error", str(exc))
 
+    def dictation_hotwords(
+        self, permanent=(), weda_context: str = "", corrections=(), *, include_weda: bool = False
+    ) -> HotwordBundle:
+        medical = self.config.get("medical_transcription", {})
+        return build_hotword_bundle(
+            permanent,
+            weda_context,
+            corrections,
+            glossary=self.dictation_glossary,
+            include_weda=include_weda,
+            max_hotwords=int(medical.get("max_hotwords", MAX_HOTWORDS)),
+            max_hotword_length=int(medical.get("max_hotword_length", MAX_HOTWORD_LENGTH)),
+            max_characters=int(medical.get("max_hotwords_characters", MAX_HOTWORDS_CHARACTERS)),
+        )
+
+    def reload_dictation_glossary(self) -> bool:
+        try:
+            self.dictation_glossary = load_dictation_glossary(self.dictation_glossary_path)
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror("Glossaire de dictée", f"Lecture du glossaire impossible.\n\n{exc}", parent=self.root)
+            return False
+        return True
+
+    def edit_dictation_glossary(self) -> None:
+        if not self.reload_dictation_glossary():
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Glossaire de dictée")
+        window.transient(self.root)
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            frame,
+            text="Écrivez chaque nom propre, marque ou sigle sur une ligne, avec son orthographe exacte. "
+                 "Whisper s’en sert quand plusieurs graphies sont plausibles, en dictée à la volée et en consultation. "
+                 "Si la liste est longue, placez les termes prioritaires en premier.",
+            wraplength=540,
+        ).pack(anchor=tk.W, pady=(0, 8))
+        buttons = ttk.Frame(frame)
+        buttons.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        editor = self.create_text_widget(frame, wrap=tk.WORD, undo=True, height=12, width=58)
+        scrollbar = ttk.Scrollbar(frame, command=editor.yview)
+        editor.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        editor.pack(fill=tk.BOTH, expand=True)
+        editor.insert("1.0", "\n".join(self.dictation_glossary))
+
+        def save() -> None:
+            try:
+                medical = self.config.get("medical_transcription", {})
+                self.dictation_glossary = save_dictation_glossary(
+                    self.dictation_glossary_path, self.get_text(editor),
+                    max_term_length=max(1, int(medical.get("max_hotword_length", MAX_HOTWORD_LENGTH))),
+                )
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Glossaire de dictée", f"Enregistrement impossible.\n\n{exc}", parent=window)
+                return
+            window.destroy()
+
+        ttk.Button(buttons, text="Enregistrer", command=save, style="Accent.TButton").pack(side=tk.RIGHT)
+        ttk.Button(buttons, text="Annuler", command=window.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.grab_set()
+        editor.focus_set()
+
     def show_whisper_diagnostic_window(self) -> None:
         settings = self.get_stt_settings()
         diagnostics = settings.get("medical_whisper_diagnostics", {})
@@ -8198,10 +8478,11 @@ class AssistantApp:
             "PROMPT FINAL TRANSMIS À WHISPER\n\n"
             f"{diagnostics.get('final_prompt', '')}\n\n"
             "HOTWORDS\n"
+            f"- glossaire personnel : {diagnostics.get('glossary_count', 0)}\n"
             f"- permanents : {diagnostics.get('permanent_hotwords_count', 0)}\n"
             f"- extraits de WEDA : {diagnostics.get('weda_hotwords_count', 0)}\n"
             f"- corrections validées : {diagnostics.get('correction_hotwords_count', 0)}\n"
-            f"- total transmis : {len(final_hotwords)}\n\n"
+            f"- total préparé avant ajustement au modèle : {len(final_hotwords)}\n\n"
             + "\n".join(final_hotwords)
         )
         self.set_text(text, content, readonly=True)
@@ -8310,23 +8591,29 @@ class AssistantApp:
             return "result_3"
         return "result_1"
 
-    def remember_weda_result_payload(self, source: str, text: str) -> RichTextPayload:
+    def remember_weda_result_payload(
+        self, source: str, text: str, *, context_snapshot: WedaContext | None = None
+    ) -> RichTextPayload:
         payload = format_weda_rich_text(text)
         self.rich_result_payloads[source] = payload
         self.generated_result_originals[source] = payload.text
-        binding = self.pending_result_patient_bindings.pop(source, None) or self.capture_current_patient_binding()
+        binding = self.pending_result_patient_bindings.pop(source, None)
+        if context_snapshot is not None:
+            binding = self.capture_current_patient_binding(context_snapshot=context_snapshot)
+        elif not binding:
+            binding = self.capture_current_patient_binding()
         self.result_patient_bindings[source] = binding
         return payload
 
-    def capture_current_patient_binding(self) -> dict:
-        if not self.is_patient_lock_enabled():
+    def capture_current_patient_binding(self, *, context_snapshot: WedaContext | None = None) -> dict:
+        if context_snapshot is None and not self.is_patient_lock_enabled():
             return {
                 "patient_id": "",
                 "patient_identity": "",
                 "context_received_at": "",
                 "generated_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
             }
-        context = self.context_manager.get_latest()
+        context = context_snapshot if context_snapshot is not None else self.context_manager.get_latest()
         return {
             "patient_id": normalize_patient_id(getattr(context, "patient_id", "")) if context else "",
             "patient_identity": str(getattr(context, "patient_identity", "") or "") if context else "",
@@ -8687,13 +8974,17 @@ class AssistantApp:
             return block
         return (message.rstrip() + "\n\n---\n" + block).strip()
 
-    def build_prompt_variables(self) -> dict[str, str]:
-        context = self.context_manager.get_latest() if self.is_patient_lock_enabled() else None
+    def build_prompt_variables(self, *, context_snapshot: WedaContext | None = None) -> dict[str, str]:
+        context = context_snapshot
+        if context is None and self.is_patient_lock_enabled():
+            context = self.context_manager.get_latest()
         include_prompt = bool(self.include_prompt_var.get())
         include_context = bool(self.include_context_var.get()) and self.is_patient_lock_enabled()
         include_transcription = bool(self.include_transcription_var.get())
         include_context_metadata = include_prompt or include_context
         weda_context = self.get_active_weda_context_text() if include_context else ""
+        if include_context and context_snapshot is not None:
+            weda_context = context_snapshot.to_prompt_text()
         transcription = self.get_clean_transcription_text() if include_transcription else ""
         attachments = self.get_message_attachments_prompt_text()
         return {
@@ -9969,6 +10260,25 @@ class AssistantApp:
         self.weda_patient_status_var.set("Patient WEDA: non reçu")
         self.update_patient_safety_banner()
 
+    def receive_weda_context(self, payload: dict) -> WedaContext:
+        def ui_receive() -> WedaContext:
+            job = self.get_bound_connector_job()
+            validate_connector_context(job, payload)
+            context = self.context_manager.update_context(payload)
+            if (
+                job and payload.get("connector_job_id") == job["id"]
+                and not normalize_patient_id(job.get("patient_id"))
+            ):
+                self.set_connector_job({
+                    "patient_id": normalize_patient_id(context.patient_id),
+                    "patient_identity": context.patient_identity,
+                    "page_url": context.page_url,
+                    "context_captured_at": time.time(),
+                }, job_id=job["id"])
+            return context
+
+        return self.call_ui_sync(ui_receive)
+
     def on_server_context(self, _context) -> None:
         self.log_debug(
             "info",
@@ -9993,7 +10303,17 @@ class AssistantApp:
                 "error": payload.get("error") or "",
             },
         )
-        self.root.after(0, self.import_status_var.set, f"Import WEDA: {status}")
+        label = {
+            "inserted_active_field": "note insérée",
+            "insert_unconfirmed": "insertion à vérifier",
+            "saved": "note enregistrée",
+            "save_unconfirmed": "enregistrement à vérifier",
+            "copied_to_clipboard": "note copiée dans le presse-papiers",
+        }.get(status, status)
+        tags_to_check = payload.get("tags_to_check")
+        if status == "saved" and isinstance(tags_to_check, int) and tags_to_check > 0:
+            label += f" · étiquettes à vérifier ({tags_to_check})"
+        self.root.after(0, self.import_status_var.set, f"Import WEDA: {label}")
 
     def on_debug_log(self, _entry) -> None:
         self.root.after(0, self.log_status_var.set, "Logs: événement reçu")
@@ -10411,7 +10731,7 @@ class AssistantApp:
                 base_dir=BASE_DIR,
                 data_dir=self.data_dir,
                 config=config_snapshot,
-                microphone_count=len(self.micro_device_options),
+                microphone_count=sum(bool(value) for _, value in self.micro_device_options),
                 server_running=bool(self.server),
                 fly_hotkey_ready=bool(self._fly_dictation_hook_handles),
                 stt_label=str(self.stt_status_var.get() or self.model_manager.active_label()),

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import html
 import re
+import tempfile
 import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from pathlib import Path
 
 
 DEFAULT_WHISPER_MODEL = "large-v3"
@@ -15,6 +17,7 @@ DEFAULT_WHISPER_BEAM_SIZE = 5
 DEFAULT_WHISPER_TEMPERATURE = 0.0
 
 TRANSCRIPTION_WINDOW_SECONDS = 30
+TRANSCRIPTION_FIRST_WINDOW_SECONDS = 6
 TRANSCRIPTION_OVERLAP_SECONDS = 2
 
 MAX_DYNAMIC_PROMPT_CHARACTERS = 800
@@ -189,6 +192,27 @@ def parse_permanent_hotwords(value) -> list[str]:
     return _deduplicate_terms([re.sub(r"\s+", " ", term).strip() for term in terms if str(term).strip()])
 
 
+def load_dictation_glossary(path: Path) -> tuple[str, ...]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return ()
+    return tuple(parse_permanent_hotwords(text.splitlines()))
+
+
+def save_dictation_glossary(path: Path, text: str, *, max_term_length: int = MAX_HOTWORD_LENGTH) -> tuple[str, ...]:
+    terms = tuple(parse_permanent_hotwords(text.splitlines()))
+    for term in terms:
+        if len(term) > max_term_length:
+            raise ValueError(f"La graphie « {term[:32]}… » dépasse la limite de {max_term_length} caractères par terme.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        temporary.write_text("".join(f"{term}\n" for term in terms), encoding="utf-8")
+        temporary.replace(path)
+    return terms
+
+
 def _deduplicate_terms(terms: list[str]) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
@@ -208,10 +232,19 @@ class HotwordBundle:
     weda: tuple[str, ...]
     corrections: tuple[str, ...]
     final: tuple[str, ...]
+    glossary: tuple[str, ...] = ()
 
     @property
     def faster_whisper_value(self) -> str:
         return ", ".join(self.final)
+
+    def whisper_options(self) -> dict:
+        return {
+            "hotwords": self.faster_whisper_value,
+            "hotword_terms": self.final,
+            "hotwords_count": len(self.final),
+            "glossary_count": len(self.glossary),
+        }
 
 
 def build_hotword_bundle(
@@ -219,19 +252,24 @@ def build_hotword_bundle(
     weda_context: str = "",
     corrections=(),
     *,
+    glossary=(),
     include_weda: bool = True,
     max_hotwords: int = MAX_HOTWORDS,
     max_hotword_length: int = MAX_HOTWORD_LENGTH,
     max_characters: int = MAX_HOTWORDS_CHARACTERS,
 ) -> HotwordBundle:
+    length_limit = max(1, int(max_hotword_length))
+    # A partial proper name would suggest a different spelling.
+    glossary_lines = glossary.splitlines() if isinstance(glossary, str) else glossary
+    glossary_terms = [term for term in parse_permanent_hotwords(glossary_lines) if len(term) <= length_limit]
     permanent_terms = parse_permanent_hotwords(permanent)
     weda_terms = extract_weda_hotwords(weda_context) if include_weda else []
     correction_terms = parse_permanent_hotwords(corrections)
     final: list[str] = []
     seen: set[str] = set()
     characters = 0
-    for term in [*permanent_terms, *weda_terms, *correction_terms]:
-        cleaned = term[: max(1, int(max_hotword_length))].strip()
+    for term in [*glossary_terms, *permanent_terms, *weda_terms, *correction_terms]:
+        cleaned = term[:length_limit].strip()
         key = normalize_for_match(cleaned)
         if not cleaned or key in seen:
             continue
@@ -241,4 +279,8 @@ def build_hotword_bundle(
         seen.add(key)
         final.append(cleaned)
         characters += added
-    return HotwordBundle(tuple(permanent_terms), tuple(weda_terms), tuple(correction_terms), tuple(final))
+    included_glossary = tuple(glossary_terms[:len(final)])
+    return HotwordBundle(
+        permanent=tuple(permanent_terms), weda=tuple(weda_terms), corrections=tuple(correction_terms),
+        final=tuple(final), glossary=included_glossary,
+    )

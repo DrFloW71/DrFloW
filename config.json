@@ -139,8 +139,8 @@
     "show_sent_message": true,
     "show_weda_context": true,
     "save_history": true,
-    "window_width": 1536,
-    "window_height": 845,
+    "window_width": 1789,
+    "window_height": 737,
     "last_prompt_id": "2dd6aa6310e14f0a8a33cd3a0ad74bd3",
     "result_destination": "PDF structuré",
     "main_notebook_tab_order": [
@@ -158,7 +158,7 @@
     ]
   },
   "weda": {
-    "context_capture_delay_seconds": 60
+    "context_capture_delay_seconds": 120
   },
   "pdf": {
     "templates_dir": "data/pdf_templates",
@@ -186,7 +186,7 @@
   "tertiary_analysis": {
     "enabled": true,
     "default_prompt_id": "19452c95da5c426eac6e4127b1f60d0c",
-    "last_prompt_id": "2dd6aa6310e14f0a8a33cd3a0ad74bd3",
+    "last_prompt_id": "19452c95da5c426eac6e4127b1f60d0c",
     "auto_run_after_secondary": true,
     "include_transcription": true,
     "include_weda_context": true,
@@ -197,7 +197,7 @@
   },
   "document_now": {
     "default_prompt_id": "eec963b3c81f4f4a8e73194c7fa69184",
-    "last_prompt_id": "19452c95da5c426eac6e4127b1f60d0c",
+    "last_prompt_id": "eec963b3c81f4f4a8e73194c7fa69184",
     "default_prompt_prefix": ""
   },
   "abbreviations": {

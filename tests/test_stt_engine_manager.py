@@ -40,6 +40,8 @@ class STTEngineManagerTests(unittest.TestCase):
                 "model": "large-v3",
                 "initial_prompt": "Prompt principal WEDA très long",
                 "hotwords": "Eliquis, metformine",
+                "hotword_terms": ("Eliquis", "metformine"),
+                "glossary_count": 1,
                 "beam_size": 5,
             },
             "model": "large-v3-turbo",
@@ -56,6 +58,8 @@ class STTEngineManagerTests(unittest.TestCase):
         self.assertEqual(result["initial_prompt"], "Dictée courte")
         self.assertEqual(result["hotwords"], "")
         self.assertEqual(result["hotwords_count"], 0)
+        self.assertIsNone(result["hotword_terms"])
+        self.assertEqual(result["glossary_count"], 0)
         self.assertEqual(result["beam_size"], 1)
         self.assertEqual(result["max_new_tokens"], 128)
 

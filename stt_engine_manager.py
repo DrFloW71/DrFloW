@@ -350,7 +350,6 @@ def backend_config_for(config: dict, engine_id: str) -> dict:
             "speech_pad_ms",
             "without_timestamps",
             "initial_prompt",
-            "hotwords",
             "hotwords_count",
             "max_new_tokens",
             "no_speech_threshold",
@@ -359,6 +358,11 @@ def backend_config_for(config: dict, engine_id: str) -> dict:
         ):
             if key in config and config[key] is not None:
                 merged[key] = config[key]
+        if config.get("hotwords") is not None:
+            # A flat override also replaces the consultation's term boundaries and glossary.
+            merged["hotwords"] = config["hotwords"]
+            merged["hotword_terms"] = config.get("hotword_terms")
+            merged["glossary_count"] = config.get("glossary_count", 0)
         return merged
 
     section = dict(config.get(target, {}))

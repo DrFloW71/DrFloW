@@ -91,25 +91,28 @@ Installer `tampermonkey/weda_bridge.user.js` dans Tampermonkey.
 
 Dans WEDA, le bouton flottant permet :
 
-- d’envoyer un contexte patient vers l’application, en lisant les documents/iframes WEDA accessibles et en dépliant l’historique via `Suite WEDA` quand le bouton est présent ;
+- d’envoyer l’historique du dossier vers DrFloW, y compris depuis une consultation ou une feuille de soins grâce à un onglet WEDA ouvert en arrière-plan ;
 - d’importer le dernier résultat préparé par l’application dans le champ de consultation WEDA (`ConsultationForm.aspx`, champ `contenteditable`) ou, à défaut, dans le champ actif fiable ;
-- de bloquer l’import si le `PatDk` WEDA courant ne correspond pas au patient attaché au résultat.
+- de bloquer l’import si le `PatDk` WEDA courant ne correspond pas au patient attaché au résultat ;
+- de vérifier dans « Diagnostic WEDA » si le dossier, la connexion à DrFloW et les commandes de la page sont détectés ;
 - de copier les logs Tampermonkey si le serveur local n’est pas joignable.
 
 En mode manuel, l’import nécessite un clic explicite côté WEDA après validation dans l’application.
 
 En mode `Connecteur WEDA actif`, les touches configurées dans l’interface remplacent le couple `PageUp` / `PageDown` du connecteur Heidi :
 
-- déclenchement : depuis l’accueil patient WEDA, démarre une nouvelle dictée et programme la récupération du contexte après le délai configuré ;
-- arrêt / envoi : arrête la dictée, capture immédiatement le contexte si l’accueil patient est encore affiché, envoie contexte + transcription + prompt à LM Studio, attend le résultat, ouvre la consultation WEDA, insère le texte puis tente le retour à l’accueil patient.
+- Le déclenchement démarre une nouvelle dictée et programme la récupération du contexte après le délai configuré. Le patient est rattaché lors de cette collecte à partir du dossier affiché dans l’onglet WEDA actif. La collecte reprend après une navigation ou un rechargement.
+- arrêt / envoi : arrête la dictée et ouvre un onglet « DrFloW · Transfert WEDA » en arrière-plan à partir de l’accueil du dossier. Cet onglet actualise l’historique, ouvre la consultation, attend le champ Interrogatoire, insère le résultat de la dictée et complète les champs vides et les étiquettes.
 
-Le pont mémorise le travail en cours dans `localStorage` pour reprendre après les navigations WEDA. En cas de page ou bouton introuvable, il affiche un badge et laisse un fallback manuel avec logs.
+Le pont reprend le transfert dans l’onglet de travail après les rechargements WEDA. Il réutilise le contexte collecté pour la même dictée et le même patient. Les changements de la page WEDA réveillent le transfert dès que les champs sont prêts, et le résultat est récupéré une seule fois par page. Il garde la trace des clics sur les étiquettes pour éviter de les répéter. Avec le retour automatique activé, cet onglet se ferme dès que la note est retrouvée sur l’accueil du même dossier. Si une étape nécessite une intervention ou si la sauvegarde reste à vérifier, l’onglet de travail reste ouvert. L’onglet depuis lequel l’arrêt a été demandé reste sur sa page.
 
 ## Transcription médicale progressive Large-v3
 
-La dictée principale utilise par défaut `faster-whisper` avec le modèle complet `large-v3`, CUDA, FP16, français forcé, `beam_size=5` et `temperature=0`. L’audio est capturé en continu puis transcrit dans l’ordre par fenêtres de 30 secondes avec 2 secondes de chevauchement. À l’arrêt, toute fin de consultation encore en mémoire est transcrite, même si elle dure moins de 30 secondes. La répétition textuelle due au chevauchement est retirée par comparaison déterministe des mots, sans rapprochement approximatif des nombres, doses ou latéralités.
+La dictée principale utilise par défaut `faster-whisper` avec le modèle complet `large-v3`, CUDA, FP16, français forcé, `beam_size=5` et `temperature=0`. L’audio est capturé en continu puis transcrit dans l’ordre, avec une première fenêtre de 6 secondes, des fenêtres suivantes de 30 secondes et 2 secondes de chevauchement. À l’arrêt, toute fin de consultation encore en mémoire est transcrite, même si elle dure moins de 30 secondes. La répétition textuelle due au chevauchement est retirée par comparaison déterministe des mots, sans rapprochement approximatif des nombres, doses ou latéralités.
 
-L’onglet `Prompt Whisper` contient le prompt médical fixe, un bouton de restauration, les options d’enrichissement WEDA et le lexique permanent local. `Diagnostic Whisper` montre localement le prompt final et les hotwords réellement préparés. Le contexte dynamique est nettoyé, limité à 800 caractères et n’inclut pas l’identité administrative du patient. Si la version installée de `faster-whisper` ne comprend pas `hotwords`, DrFloW le signale puis poursuit avec le prompt dynamique.
+Le bouton **Glossaire**, dans la barre de dictée à la volée et dans **Transcription → Transcription brute**, ouvre la même liste personnelle. Saisissez un nom propre, une marque ou un sigle par ligne avec sa graphie exacte, puis cliquez sur **Enregistrer**. Dès la prochaine dictée à la volée ou le prochain segment de consultation, `faster-whisper` utilise ces graphies comme indices pendant la reconnaissance. Le résultat dépend des sons entendus. Placez les termes les plus importants en tête si la liste est longue, car la fenêtre du modèle est limitée. Le glossaire est conservé sur ce poste dans `data/dictation_glossary.txt`, ignoré par Git. Enregistrer une liste vide désactive cette aide.
+
+L’onglet `Prompt Whisper` contient le prompt médical fixe, un bouton de restauration, les options d’enrichissement WEDA et le lexique de consultation. `Diagnostic Whisper` affiche les termes préparés pour la consultation. Le contexte dynamique est nettoyé, limité à 800 caractères et n’inclut pas l’identité administrative du patient. Sur les versions de `faster-whisper` qui refusent le paramètre `hotwords`, DrFloW utilise le prompt initial pour transmettre les graphies du glossaire qui y tiennent.
 
 L’onglet principal `Transcription` regroupe les deux niveaux dans deux sous-onglets distincts :
 
